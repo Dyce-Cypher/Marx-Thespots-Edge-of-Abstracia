@@ -1512,18 +1512,25 @@
     const fantasyIncomingDisplayColor = new THREE.Color();
     const fantasyPhotocellHsl = { h: 0, s: 0, l: 0 };
 
+    function enterFantasySignalLost() {
+      if (fantasySignalLost) return;
+      fantasyStaticLevel = 1;
+      fantasySignalLost = true;
+      player.velocity.set(0, 0, 0);
+      signalStaticOverlay.style.opacity = '1';
+      signalLostCount.textContent = `SHAPES FOUND: ${fantasyGoalCount}`;
+      signalLostScreen.hidden = false;
+      signalLostScreen.removeAttribute('hidden');
+    }
+
     function addFantasyStatic(amount) {
       if (fantasySignalLost) return;
       fantasyStaticLevel = THREE.MathUtils.clamp(fantasyStaticLevel + amount, 0, 1);
-      if (fantasyStaticLevel >= 1) {
-        fantasyStaticLevel = 1;
-        fantasySignalLost = true;
-        player.velocity.set(0, 0, 0);
-      }
+      if (fantasyStaticLevel >= 0.999) enterFantasySignalLost();
     }
 
     function updateFantasySignalState(dt) {
-      if (!fantasySignalLost && fantasy.state.serialSynchronized && fantasy.state.imuReceived) {
+      if (!fantasySignalLost && fantasy.state.serialSynchronized) {
         // Passive buildup accelerates as more objective rounds are found.
         const buildupRate = 0.004 + Math.min(0.020, fantasyGoalCount * 0.0014);
         fantasyStaticLevel = THREE.MathUtils.clamp(fantasyStaticLevel + buildupRate * dt, 0, 1);
@@ -1534,12 +1541,9 @@
             1
           );
         }
-        if (fantasyStaticLevel >= 1) {
-          fantasyStaticLevel = 1;
-          fantasySignalLost = true;
-          player.velocity.set(0, 0, 0);
-        }
+        if (fantasyStaticLevel >= 0.999) enterFantasySignalLost();
       }
+      if (!fantasySignalLost && fantasyStaticLevel >= 0.999) enterFantasySignalLost();
       signalStaticOverlay.style.opacity = fantasyStaticLevel.toFixed(3);
       signalLostScreen.hidden = !fantasySignalLost;
       signalLostCount.textContent = `SHAPES FOUND: ${fantasyGoalCount}`;
