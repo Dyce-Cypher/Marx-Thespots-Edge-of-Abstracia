@@ -1,0 +1,3019 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Simulation Active - Marx Thespot Institute</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="camera-vignette" aria-hidden="true"></div>
+  <div id="boundary-grain" aria-hidden="true"></div>
+  <div id="signal-static" aria-hidden="true"></div>
+  <div id="signal-lost-screen" hidden> SIGNAL LOST <small id="signal-lost-count">SHAPES FOUND: 0</small></div>
+  <div id="hud">
+    <pre id="debug-readout" hidden></pre>
+    <div class="help">
+      WASD MOVE / SPACE JUMP / SHIFT FLY / CTRL DOWN / C FREE CAM / WHEEL ZOOM / CLICK + MOUSE ORBIT / ` DEBUG
+    </div>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+    import { Line2 } from 'three/addons/lines/Line2.js';
+    import { LineGeometry } from 'three/addons/lines/LineGeometry.js';
+    import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
+    import { createDebugSystem } from './debug.js';
+    import { createFantasyController } from './Fantasy.js';
+    import {
+      AFTERIMAGE_LIFETIME,
+      AFTERIMAGE_MAX_SPEED,
+      AFTERIMAGE_POOL_SIZE,
+      AFTERIMAGE_SPEED_THRESHOLD,
+      AFTERIMAGE_TICK,
+      AIR_ACCELERATION,
+      AIR_DRAG,
+      AIR_MAX_SPEED,
+      AUTONOMOUS_MARBLE_COUNT,
+      AUTONOMOUS_MAX_RADIUS,
+      AUTONOMOUS_MIN_RADIUS,
+      AUTONOMOUS_RECENTER_DISTANCE,
+      AUTONOMOUS_TRAIL_POINTS,
+      AUTONOMOUS_TRAIL_TICK,
+      CHUNK_SIZE,
+      FIRST_PERSON_CAMERA_DISTANCE,
+      FLIGHT_ACCELERATION,
+      FLIGHT_DRAG,
+      FLIGHT_MAX_SPEED,
+      FOG_RENDER_MARGIN,
+      GRAVITY_ORIENTATION_RESPONSE,
+      GROUND_ACCELERATION,
+      GROUND_FRICTION,
+      GROUND_MAX_SPEED,
+      ISLAND_GRAVITY_ACCELERATION,
+      ISLANDS_PER_CHUNK,
+      ISLAND_STREAM_BOUND_RADIUS,
+      ISLAND_VIEW_DISTANCE,
+      ISLAND_VIEW_HALF_ANGLE_FIRST_PERSON,
+      ISLAND_VIEW_HALF_ANGLE_THIRD_PERSON,
+      JUMP_SPEED,
+      OBJECT_SPAWN_MAX_DISTANCE,
+      OBJECT_SPAWN_MIN_DISTANCE,
+      PLAY_AREA_SCALE,
+      SHAPE_FADE_DELAY,
+      SHAPE_MAX_SIZE,
+      SHAPE_MIN_SIZE,
+      SHAPE_OPACITY,
+      SHAPE_STREAM_BOUND_RADIUS,
+      SHAPE_STREAM_RETENTION_DISTANCE,
+      SHAPES_PER_CHUNK_MAX,
+      SHAPES_PER_CHUNK_MIN,
+      SPHERE_GRAVITY_HEIGHT,
+      STREAM_RETENTION_DISTANCE,
+      TAU,
+      VIEW_DISTANCE,
+      WORLD_BOTTOM,
+      WORLD_BOUNDARY_ZONE,
+      WORLD_REBASE_LIMIT,
+      WORLD_SPAWN_MARGIN,
+      WORLD_TOP
+    } from './config.js';
+
+    /*
+     * EDGE OF ABSTRACIA — MAINTAINER MAP
+     *
+     * This file intentionally remains a standalone build. The major systems
+     * are kept in stable sections below so future changes can be made without
+     * hunting through the animation loop.
+     *
+     * 1. Configuration and reusable math state
+     * 2. Scene, post-processing, and lighting
+     * 3. Procedural world helpers and atmosphere
+     * 4. Island generation, collision data, and island streaming
+     * 5. Shape/object generation and streaming
+     * 6. Player, afterimages, debug tools, and input
+     * 7. Gravity, movement, collision, and camera systems
+     * 8. Main update/render loop
+     *
+     * Important invariants:
+     * - Seeded island preview data must consume random values in the same order
+     *   as createIsland(), or view-cone streaming will pop the wrong bounds.
+     * - Visible island geometry and its collider must use the same local top,
+     *   bottom, and orientation values.
+     * - Objects can be hidden by fog culling, but their collision state must be
+     *   disabled separately and deliberately.
+     */
+
+    // ========================================================================
+    // 1. CONFIGURATION AND REUSABLE MATH STATE
+    // ========================================================================
+    const UP = new THREE.Vector3(0, 1, 0);
+    const temp = new THREE.Vector3();
+    const temp2 = new THREE.Vector3();
+    const temp5 = new THREE.Vector3();
+    const collisionMatrix = new THREE.Matrix4();
+    const collisionLocal = new THREE.Vector3();
+    const gravityLocalDelta = new THREE.Vector3();
+    const collisionClosest = new THREE.Vector3();
+    const collisionDelta = new THREE.Vector3();
+    const collisionNormal = new THREE.Vector3();
+    const collisionVelocity = new THREE.Vector3();
+    const shapeTriangleA = new THREE.Vector3();
+    const shapeTriangleB = new THREE.Vector3();
+    const shapeTriangleC = new THREE.Vector3();
+    const shapeTriangleAB = new THREE.Vector3();
+    const shapeTriangleAC = new THREE.Vector3();
+    const shapeTriangleAP = new THREE.Vector3();
+    const shapeTriangleBP = new THREE.Vector3();
+    const shapeTriangleCP = new THREE.Vector3();
+    const shapeTriangleClosest = new THREE.Vector3();
+    const shapeTriangleFaceNormal = new THREE.Vector3();
+    const shapeTriangleBestNormal = new THREE.Vector3();
+    const shapeTriangleInsideNormal = new THREE.Vector3();
+    const cameraTarget = new THREE.Vector3();
+    const cameraDesired = new THREE.Vector3();
+    const cameraSafe = new THREE.Vector3();
+    const cameraOrbitUp = new THREE.Vector3();
+    const cameraOrbitForward = new THREE.Vector3();
+    const cameraOrbitRight = new THREE.Vector3();
+    const cameraOrbitOffset = new THREE.Vector3();
+    const cameraLookDirection = new THREE.Vector3();
+    const cameraInputForward = new THREE.Vector3();
+    const cameraInputRight = new THREE.Vector3();
+    const cameraCollisionPath = new THREE.Vector3();
+    const cameraCollisionCenter = new THREE.Vector3();
+    const cameraCollisionClosest = new THREE.Vector3();
+    const freeCameraPosition = new THREE.Vector3();
+    const freeCameraLookDirection = new THREE.Vector3();
+    const freeCameraRight = new THREE.Vector3();
+    const freeCameraMove = new THREE.Vector3();
+    const islandToPlayer = new THREE.Vector3();
+    const islandCenterA = new THREE.Vector3();
+    const islandCenterB = new THREE.Vector3();
+    const debugWorldQuaternion = new THREE.Quaternion();
+    const gravityRotation = new THREE.Quaternion();
+    const gravityStep = new THREE.Quaternion();
+    const cameraExitPosition = new THREE.Vector3();
+    const cameraExitNormalPosition = new THREE.Vector3();
+    const cameraExitQuaternion = new THREE.Quaternion();
+    const cameraExitNormalQuaternion = new THREE.Quaternion();
+    const streamFrustum = new THREE.Frustum();
+    const streamProjectionView = new THREE.Matrix4();
+    const streamCameraWorld = new THREE.Matrix4();
+    const streamCameraInverse = new THREE.Matrix4();
+    const streamBoundsSphere = new THREE.Sphere();
+    const streamBoundsCenter = new THREE.Vector3();
+    const streamBoundsEuler = new THREE.Euler();
+    const streamUnitScale = new THREE.Vector3(1, 1, 1);
+
+    // ========================================================================
+    // 2. SCENE, POST-PROCESSING, AND LIGHTING
+    // ========================================================================
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x03040b);
+    // A near-to-far veil hides the edge of the streamed view distance while
+    // preserving the dark void close to the camera.
+    const sceneFog = new THREE.Fog(0x03040b, 240, 1250);
+    scene.fog = sceneFog;
+
+    // Keep the camera far plane beyond the island stream so the star shell can
+    // remain visible behind distant geometry without changing the near fog.
+    const camera = new THREE.PerspectiveCamera(54, innerWidth / innerHeight, .1, 7200);
+    camera.position.set(0, 9, 15);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 1.7));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.2;
+    document.body.appendChild(renderer.domElement);
+
+    const FocusRangeShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        resolution: { value: new THREE.Vector2(innerWidth, innerHeight) },
+        focusRadius: { value: .31 },
+        blurStrength: { value: 6.0 },
+        edgeStrength: { value: .3 },
+        boundaryDesaturate: { value: 0 }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+        fragmentShader: `
+        uniform sampler2D tDiffuse;
+        uniform vec2 resolution;
+        uniform float focusRadius;
+        uniform float blurStrength;
+        uniform float edgeStrength;
+        uniform float boundaryDesaturate;
+        varying vec2 vUv;
+
+        void main() {
+          vec2 centered = vUv - .5;
+          float aspect = resolution.x / max(resolution.y, 1.0);
+          vec2 corrected = vec2(centered.x * aspect, centered.y);
+          float radius = length(corrected);
+          float edge = smoothstep(focusRadius, .78, radius);
+          // Symmetric 3x3 Gaussian kernel. Unlike the previous radial
+          // sampling, this never favors an X-shaped pair of directions.
+          vec2 blurOffset = (1.0 / resolution) * blurStrength * edge;
+          vec4 color = texture2D(tDiffuse, vUv + vec2(-blurOffset.x, -blurOffset.y));
+          color += texture2D(tDiffuse, vUv + vec2(0.0, -blurOffset.y)) * 2.0;
+          color += texture2D(tDiffuse, vUv + vec2(blurOffset.x, -blurOffset.y));
+          color += texture2D(tDiffuse, vUv + vec2(-blurOffset.x, 0.0)) * 2.0;
+          color += texture2D(tDiffuse, vUv) * 4.0;
+          color += texture2D(tDiffuse, vUv + vec2(blurOffset.x, 0.0)) * 2.0;
+          color += texture2D(tDiffuse, vUv + vec2(-blurOffset.x, blurOffset.y));
+          color += texture2D(tDiffuse, vUv + vec2(0.0, blurOffset.y)) * 2.0;
+          color += texture2D(tDiffuse, vUv + vec2(blurOffset.x, blurOffset.y));
+          color /= 16.0;
+
+          float vignette = smoothstep(.46, .84, radius) * edgeStrength;
+          color.rgb *= 1.0 - vignette;
+          float luminance = dot(color.rgb, vec3(.299, .587, .114));
+          color.rgb = mix(color.rgb, vec3(luminance), boundaryDesaturate);
+          gl_FragColor = color;
+        }
+      `
+    };
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), .32, .55, .46);
+    composer.addPass(bloom);
+    const focusRangePass = new ShaderPass(FocusRangeShader);
+    focusRangePass.renderToScreen = true;
+    focusRangePass.enabled = false;
+    composer.addPass(focusRangePass);
+
+    scene.add(new THREE.HemisphereLight(0x9ca8ff, 0x09091c, .78));
+    const keyLight = new THREE.DirectionalLight(0xc2e7ff, 1.65);
+    keyLight.position.set(-40, 90, 30);
+    scene.add(keyLight);
+    const magentaLight = new THREE.PointLight(0xb04cff, 7, 180, 2);
+    magentaLight.position.set(-22, 20, -48);
+    scene.add(magentaLight);
+    const cyanLight = new THREE.PointLight(0x24d9ff, 6, 150, 2);
+    cyanLight.position.set(42, 12, 18);
+    scene.add(cyanLight);
+    const fullbrightLight = new THREE.AmbientLight(0xffffff, 2.2);
+    scene.add(fullbrightLight);
+
+    const colliders = [];
+    const chunks = new Map();
+    const shapeChunks = new Map();
+    const objects = [];
+
+    // ========================================================================
+    // 3. PROCEDURAL WORLD HELPERS AND ATMOSPHERE
+    // ========================================================================
+    // FUNCTION: hash — returns a repeatable 0..1 value for a coordinate and salt.
+    function hash(x, z, salt = 0) {
+      const s = Math.sin(x * 127.1 + z * 311.7 + salt * 74.3) * 43758.5453123;
+      return s - Math.floor(s);
+    }
+    // FUNCTION: seeded — creates the deterministic random stream used by one world chunk.
+    function seeded(cx, cz, salt = 0) {
+      let state = ((cx * 374761393) ^ (cz * 668265263) ^ Math.imul(salt, 1442695041)) >>> 0;
+      return () => {
+        state = Math.imul(state ^ state >>> 15, 1 | state);
+        state ^= state + Math.imul(state ^ state >>> 7, 61 | state);
+        return ((state ^ state >>> 14) >>> 0) / 4294967296;
+      };
+    }
+    // FUNCTION: smoothNoise — interpolates neighboring hash values into terrain noise.
+    function smoothNoise(x, z) {
+      const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+      const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+      const a = hash(ix, iz), b = hash(ix + 1, iz), c = hash(ix, iz + 1), d = hash(ix + 1, iz + 1);
+      return THREE.MathUtils.lerp(THREE.MathUtils.lerp(a, b, ux), THREE.MathUtils.lerp(c, d, ux), uz);
+    }
+    // FUNCTION: terrainRadius — produces the organic island outline radius at an angle.
+    function terrainRadius(angle, seed) {
+      let r = 30 + smoothNoise(Math.cos(angle) * 1.2 + seed, Math.sin(angle) * 1.2 - seed) * 18;
+      r += Math.sin(angle * 3 + seed) * 5 + Math.sin(angle * 7 - seed * 2) * 3;
+      return Math.max(16, r);
+    }
+    // FUNCTION: createSoftGlowTexture — builds the reusable radial texture for glows and sprites.
+    function createSoftGlowTexture() {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 256;
+      const context = canvas.getContext('2d');
+      const gradient = context.createRadialGradient(128, 128, 4, 128, 128, 128);
+      gradient.addColorStop(0, 'rgba(255, 255, 255, .34)');
+      gradient.addColorStop(.35, 'rgba(255, 255, 255, .13)');
+      gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, 256, 256);
+      return new THREE.CanvasTexture(canvas);
+    }
+    const softGlowTexture = createSoftGlowTexture();
+    // FUNCTION: addCollider — registers collision metadata on a mesh or proxy object.
+    function addCollider(mesh, type, data = {}) {
+      mesh.userData.collider = { type, enabled: true, ...data };
+      colliders.push(mesh);
+    }
+
+    // FUNCTION: createNebulae — adds the distant fog-independent nebula sprite field.
+    function createNebulae() {
+      const group = new THREE.Group();
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      const gradient = ctx.createRadialGradient(128, 128, 4, 128, 128, 128);
+      gradient.addColorStop(0, 'rgba(180, 105, 255, .34)');
+      gradient.addColorStop(.34, 'rgba(36, 196, 255, .16)');
+      gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, 256, 256);
+      const texture = new THREE.CanvasTexture(canvas);
+      const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false, depthTest: false, fog: false, blending: THREE.AdditiveBlending });
+      for (let i = 0; i < 26; i++) {
+        const sprite = new THREE.Sprite(material.clone());
+        sprite.material.opacity = .06 + hash(i, 8) * .1;
+        const nebulaAngle = hash(i, 3) * TAU;
+        const nebulaDistance = 1500 + hash(i, 4) * 4000;
+        sprite.position.set(Math.cos(nebulaAngle) * nebulaDistance, -2800 + hash(i, 9) * 5600, Math.sin(nebulaAngle) * nebulaDistance);
+        sprite.scale.setScalar(420 + hash(i, 12) * 680);
+        sprite.material.rotation = hash(i, 19) * TAU;
+        group.add(sprite);
+      }
+      scene.add(group);
+      return group;
+    }
+
+    // FUNCTION: createParticles — creates the camera-relative colored star particle field.
+    function createParticles() {
+      const count = 32000;
+      const positions = new Float32Array(count * 3);
+      const colors = new Float32Array(count * 3);
+      const phases = new Float32Array(count);
+      const sizes = new Float32Array(count);
+      const primaryChannels = new Float32Array(count);
+      const palette = [new THREE.Color('#70f4ff'), new THREE.Color('#c27bff'), new THREE.Color('#ff82c8'), new THREE.Color('#ffd79c')];
+      for (let i = 0; i < count; i++) {
+        const radius = ISLAND_VIEW_DISTANCE * (.78 + hash(i, 41) * .25);
+        const theta = hash(i, 42) * TAU;
+        const vertical = hash(i, 43) * 2 - 1;
+        const horizontal = Math.sqrt(Math.max(0, 1 - vertical * vertical));
+        positions[i * 3] = Math.cos(theta) * horizontal * radius;
+        positions[i * 3 + 1] = vertical * radius;
+        positions[i * 3 + 2] = Math.sin(theta) * horizontal * radius;
+        const color = palette[i % palette.length];
+        colors[i * 3] = color.r; colors[i * 3 + 1] = color.g; colors[i * 3 + 2] = color.b;
+        phases[i] = hash(i, 44) * TAU;
+        sizes[i] = .65 + hash(i, 45) * 1.35;
+        primaryChannels[i] = i % 3;
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geometry.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+      geometry.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+      geometry.setAttribute('aPrimary', new THREE.BufferAttribute(primaryChannels, 1));
+      const material = new THREE.ShaderMaterial({
+        uniforms: { uTime: { value: 0 }, uBlurEnabled: { value: 0 } },
+        vertexColors: true,
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+        fog: false,
+        blending: THREE.AdditiveBlending,
+        vertexShader: `
+          attribute float aPhase;
+          attribute float aSize;
+          attribute float aPrimary;
+          varying vec3 vColor;
+          varying float vFlicker;
+          uniform float uTime;
+          uniform float uBlurEnabled;
+          void main() {
+            vec3 rgbColor = aPrimary < .5
+              ? vec3(1.0, 0.0, 0.0)
+              : aPrimary < 1.5
+                ? vec3(0.0, 1.0, 0.0)
+                : vec3(0.0, 0.0, 1.0);
+            vColor = mix(color, rgbColor, uBlurEnabled);
+            vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+            // Keep the same time-based pulse in both sharp and GBlur modes;
+            // the blurred halo also receives this exact flicker signal.
+            float flicker = .46 + .54 * (.5 + .5 * sin(uTime * (1.1 + aSize * .65) + aPhase));
+            vFlicker = flicker;
+            float starScale = mix(180.0, 620.0, uBlurEnabled);
+            float minimumSize = mix(1.0, 7.0, uBlurEnabled);
+            // Keep a larger footprint only while focus blur is enabled, so
+            // the Gaussian pass can soften the star without changing the
+            // normal sharp-star presentation.
+            gl_PointSize = max(minimumSize, aSize * flicker * (starScale / max(1.0, -viewPosition.z)));
+            gl_Position = projectionMatrix * viewPosition;
+          }
+        `,
+        fragmentShader: `
+          varying vec3 vColor;
+          varying float vFlicker;
+          uniform float uBlurEnabled;
+          void main() {
+            float distanceFromCenter = length(gl_PointCoord - .5);
+            float sharpCore = smoothstep(.5, .08, distanceFromCenter);
+            float halo = smoothstep(.5, .0, distanceFromCenter) * .72 * uBlurEnabled;
+            float blurredCore = smoothstep(.22, .0, distanceFromCenter) * .9;
+            float core = mix(sharpCore, blurredCore, uBlurEnabled);
+            float alpha = (halo + core) * vFlicker;
+            if (alpha < .01) discard;
+            float brightnessBoost = mix(1.0, 1.8, uBlurEnabled);
+            gl_FragColor = vec4(vColor * (.72 + vFlicker * .55) * brightnessBoost, alpha);
+          }
+        `
+      });
+      material.toneMapped = false;
+      const points = new THREE.Points(geometry, material);
+      points.frustumCulled = false;
+      points.renderOrder = -5;
+      scene.add(points);
+      return points;
+    }
+    // FUNCTION: createRibbonField — creates distant animated ribbon trails outside the play area.
+    function createRibbonField() {
+      const group = new THREE.Group();
+      const colors = [0x5bdcff, 0xb77cff, 0xff77c8, 0x7d8cff];
+      for (let i = 0; i < 6; i++) {
+        const points = [];
+        const angle = hash(i, 72) * TAU;
+        const distance = ISLAND_VIEW_DISTANCE * (.4 + hash(i, 73) * .2);
+        const height = -220 + hash(i, 74) * 620;
+        for (let j = 0; j < 9; j++) {
+          const t = j / 8;
+          const wave = Math.sin(t * TAU * 1.35 + hash(i, 75) * TAU) * 150;
+          const along = (t - .5) * ISLAND_VIEW_DISTANCE * (.42 + hash(i, 80) * .18);
+          points.push(new THREE.Vector3(
+            Math.cos(angle) * distance + Math.cos(angle + Math.PI * .5) * wave + along * Math.cos(angle),
+            height + Math.sin(t * TAU * 1.7 + i) * 90,
+            Math.sin(angle) * distance + Math.sin(angle + Math.PI * .5) * wave + along * Math.sin(angle)
+          ));
+        }
+        const curve = new THREE.CatmullRomCurve3(points, false, 'centripetal', .55);
+        const geometry = new THREE.TubeGeometry(curve, 96, .16 + hash(i, 76) * .12, 5, false);
+        const material = new THREE.MeshBasicMaterial({ color: colors[i % colors.length], transparent: true, opacity: .07 + hash(i, 77) * .05, fog: false, depthWrite: false, blending: THREE.AdditiveBlending });
+        const ribbon = new THREE.Mesh(geometry, material);
+        ribbon.userData.phase = hash(i, 78) * TAU;
+        ribbon.userData.speed = .018 + hash(i, 79) * .035;
+        group.add(ribbon);
+      }
+      group.userData.ribbonTime = 0;
+      scene.add(group);
+      return group;
+    }
+    const nebulaField = createNebulae();
+    const particleField = createParticles();
+    const ribbonField = createRibbonField();
+
+    // ========================================================================
+    // 4. ISLAND GENERATION, COLLISION DATA, AND STREAMING
+    // ========================================================================
+    // Island type selection is intentionally centralized here. Cube and sphere
+    // branches remain available for future reactivation; the current pass uses
+    // only the original organic island form.
+    // FUNCTION: createIsland — generates one seeded island, its visible geometry, glow, and collider.
+    function createIsland(cx, cz, variant = 0) {
+      const random = seeded(cx, cz, variant);
+      const group = new THREE.Group();
+      group.position.set(cx * CHUNK_SIZE, 0, cz * CHUNK_SIZE);
+      group.rotation.set(random() * TAU, random() * TAU, random() * TAU);
+      group.userData.key = `${cx},${cz},${variant}`;
+      const islandY = WORLD_BOTTOM + WORLD_SPAWN_MARGIN + random() * (WORLD_TOP - WORLD_BOTTOM - WORLD_SPAWN_MARGIN * 2);
+      const seed = random() * 100;
+      const islandScale = 1.35 + random() * 5.05;
+      // Cube and sphere variants remain implemented for later reactivation;
+      // this pass returns island generation to the original organic form.
+      random();
+      const islandType = 'organic';
+      const points = 40;
+      const top = [];
+      const bottom = [];
+      const islandColor = new THREE.Color().setHSL(.48 + random() * .42, .58 + random() * .2, .2 + random() * .13);
+      const topY = islandY + .08;
+      let bottomY = islandY - 90 - random() * 120;
+      let island;
+      let islandCollider;
+      let gravityRadius;
+      let solidRadius;
+      if (islandType === 'organic') {
+        const organicPoints = 40;
+        for (let i = 0; i < organicPoints; i++) {
+          const angle = i / organicPoints * TAU;
+          const radius = terrainRadius(angle, seed) * islandScale;
+          // The original island form is a broad irregular top with a dark,
+          // point-bottom shell below it.
+          top.push(new THREE.Vector3(Math.cos(angle) * radius, topY, Math.sin(angle) * radius));
+          bottom.push(new THREE.Vector3(0, bottomY, 0));
+        }
+        const vertices = [];
+        const vertexColors = [];
+        const indices = [];
+        const gradientY = topY - 42 - random() * 22;
+        const gradientT = THREE.MathUtils.clamp((gradientY - bottomY) / Math.max(.001, topY - bottomY), 0, 1);
+        const gradientColor = islandColor.clone().multiplyScalar(.035);
+        for (let i = 0; i < organicPoints; i++) {
+          const j = (i + 1) % organicPoints;
+          const gradientA = new THREE.Vector3(top[i].x * gradientT, gradientY, top[i].z * gradientT);
+          vertices.push(
+            top[i].x, top[i].y, top[i].z,
+            gradientA.x, gradientA.y, gradientA.z,
+            bottom[i].x, bottom[i].y, bottom[i].z
+          );
+          vertexColors.push(
+            islandColor.r, islandColor.g, islandColor.b,
+            gradientColor.r, gradientColor.g, gradientColor.b,
+            0, 0, 0
+          );
+          const base = i * 3, next = j * 3;
+          indices.push(
+            base, next, base + 1, next, next + 1, base + 1,
+            base + 1, next + 1, base + 2, next + 1, next + 2, base + 2
+          );
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+        geometry.setAttribute('color', new THREE.Float32BufferAttribute(vertexColors, 3));
+        geometry.setIndex(indices);
+        geometry.computeVertexNormals();
+        island = new THREE.Mesh(
+          geometry,
+          new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true, emissive: islandColor.clone().multiplyScalar(.04), emissiveIntensity: .35 })
+        );
+        island.receiveShadow = true;
+        group.add(island);
+
+        const groundColor = islandColor.clone().offsetHSL(.02, .1, .12);
+        const groundVertices = [0, topY, 0];
+        const groundColors = [groundColor.r, groundColor.g, groundColor.b];
+        const groundIndices = [];
+        for (let i = 0; i < organicPoints; i++) {
+          const j = (i + 1) % organicPoints;
+          groundVertices.push(top[i].x, topY, top[i].z);
+          groundColors.push(islandColor.r, islandColor.g, islandColor.b);
+          groundIndices.push(0, j + 1, i + 1);
+        }
+        const groundGeometry = new THREE.BufferGeometry();
+        groundGeometry.setAttribute('position', new THREE.Float32BufferAttribute(groundVertices, 3));
+        groundGeometry.setAttribute('color', new THREE.Float32BufferAttribute(groundColors, 3));
+        groundGeometry.setIndex(groundIndices);
+        groundGeometry.computeVertexNormals();
+        const ground = new THREE.Mesh(
+          groundGeometry,
+          new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true, emissive: groundColor.clone().multiplyScalar(.04), emissiveIntensity: .3 })
+        );
+        ground.receiveShadow = true;
+        group.add(ground);
+
+        gravityRadius = Math.max(...top.map(point => Math.hypot(point.x, point.z)));
+        solidRadius = Math.max(Math.max(...top.map(point => Math.hypot(point.x, point.z))), topY - bottomY) + 18;
+        islandCollider = island;
+        addCollider(island, 'island', {
+          islandType,
+          topY,
+          bottomY,
+          gravityRadius,
+          solidRadius,
+          streamAssetRadius: 24 + 184 * islandScale,
+          topPolygon: top.map(point => [point.x, point.z]),
+          bottomPolygon: bottom.map(point => [point.x, point.z])
+        });
+      } else if (islandType === 'sphere') {
+        const sphereRadius = terrainRadius(0, seed) * islandScale;
+        const sphereCenterY = topY - sphereRadius;
+        bottomY = sphereCenterY - sphereRadius;
+        const sphereGeometry = new THREE.SphereGeometry(sphereRadius, 28, 18);
+        const sphereMaterial = new THREE.MeshLambertMaterial({ color: islandColor, emissive: islandColor.clone().multiplyScalar(.04), emissiveIntensity: .35 });
+        island = new THREE.Mesh(sphereGeometry, sphereMaterial);
+        island.position.y = sphereCenterY;
+        island.receiveShadow = true;
+        group.add(island);
+
+        // Keep the physical center explicit. The collider object is separate
+        // from the render mesh so all sphere tests can use a clean local origin.
+        islandCollider = new THREE.Object3D();
+        islandCollider.position.y = sphereCenterY;
+        group.add(islandCollider);
+        const spherePolygon = [];
+        for (let i = 0; i < points; i++) {
+          const angle = i / points * TAU;
+          spherePolygon.push([Math.cos(angle) * sphereRadius, Math.sin(angle) * sphereRadius]);
+        }
+        gravityRadius = sphereRadius + SPHERE_GRAVITY_HEIGHT;
+        solidRadius = sphereRadius + 18;
+        addCollider(islandCollider, 'island', {
+          islandType,
+          topY: sphereRadius,
+          bottomY: -sphereRadius,
+          sphereRadius,
+          sphereCenterY: 0,
+          gravityRadius,
+          solidRadius,
+          streamAssetRadius: 24 + 184 * islandScale,
+          topPolygon: spherePolygon,
+          bottomPolygon: spherePolygon
+        });
+      } else {
+        const squareHalfExtent = terrainRadius(0, seed) * islandScale;
+        const cubeSize = squareHalfExtent * 2;
+        bottomY = topY - cubeSize;
+        island = new THREE.Mesh(
+          new THREE.BoxGeometry(cubeSize, cubeSize, cubeSize),
+          new THREE.MeshLambertMaterial({ color: islandColor, emissive: islandColor.clone().multiplyScalar(.04), emissiveIntensity: .35 })
+        );
+        island.position.y = topY - squareHalfExtent;
+        island.receiveShadow = true;
+        group.add(island);
+
+        top.push(
+          new THREE.Vector3(-squareHalfExtent, topY, -squareHalfExtent),
+          new THREE.Vector3(squareHalfExtent, topY, -squareHalfExtent),
+          new THREE.Vector3(squareHalfExtent, topY, squareHalfExtent),
+          new THREE.Vector3(-squareHalfExtent, topY, squareHalfExtent)
+        );
+        for (let i = 0; i < points; i++) bottom.push(new THREE.Vector3(top[i].x, bottomY, top[i].z));
+        gravityRadius = Math.sqrt(2) * squareHalfExtent;
+        solidRadius = Math.max(gravityRadius, cubeSize) + 18;
+        // Keep the collider at the island group's origin. The render cube is
+        // centered below the top plane, while collision coordinates remain
+        // directly comparable to topY and bottomY.
+        islandCollider = new THREE.Object3D();
+        group.add(islandCollider);
+        addCollider(islandCollider, 'island', {
+          islandType,
+          halfExtent: squareHalfExtent,
+          topY,
+          bottomY,
+          gravityRadius,
+          solidRadius,
+          streamAssetRadius: 24 + 184 * islandScale,
+          topPolygon: top.map(point => [point.x, point.z]),
+          bottomPolygon: bottom.map(point => [point.x, point.z])
+        });
+      }
+
+      const glowColor = random() > .5 ? 0x6ccfff : 0xb990ff;
+      // Keep the platform fill light separate from the decorative glow. Both
+      // follow the island's local top side, so random orientations remain lit.
+      const islandTopLight = new THREE.PointLight(0xffffff, .72, 180, 2);
+      islandTopLight.position.set(0, topY + 4, 0);
+      group.add(islandTopLight);
+      const islandGlow = new THREE.PointLight(glowColor, 1.35, 82, 2);
+      islandGlow.intensity = 0;
+      islandGlow.position.set(0, topY + 4, 0);
+      group.add(islandGlow);
+      const islandAura = new THREE.Sprite(new THREE.SpriteMaterial({ map: softGlowTexture, color: glowColor, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+      islandAura.position.set(0, topY + 1, 0);
+      islandAura.scale.set(72 * islandScale, 72 * islandScale, 1);
+      group.add(islandAura);
+      const islandBeacon = new THREE.Sprite(new THREE.SpriteMaterial({ map: softGlowTexture, color: glowColor, transparent: true, opacity: 0, depthWrite: false, depthTest: false, fog: false, blending: THREE.AdditiveBlending }));
+      islandBeacon.position.set(0, topY + 24, 0);
+      islandBeacon.scale.set(260 * islandScale, 260 * islandScale, 1);
+      group.add(islandBeacon);
+      group.userData.glowFade = 0;
+      group.userData.gravityGlowFade = 0;
+      group.userData.glowParts = { islandGlow, islandAura, islandBeacon };
+
+      group.userData.islandType = islandType;
+      group.userData.islandCollider = islandCollider;
+      resolveIslandOverlap(group, islandCollider);
+      scene.add(group);
+      chunks.set(group.userData.key, group);
+    }
+
+    // FUNCTION: removeIsland — disposes one streamed island and unregisters its descendants.
+    function removeIsland(group) {
+      group.traverse(child => {
+        const index = colliders.indexOf(child);
+        if (index >= 0) colliders.splice(index, 1);
+        const objectIndex = objects.indexOf(child);
+        if (objectIndex >= 0) objects.splice(objectIndex, 1);
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          if (Array.isArray(child.material)) child.material.forEach(material => material.dispose());
+          else child.material.dispose();
+        }
+      });
+      scene.remove(group);
+      chunks.delete(group.userData.key);
+    }
+
+    // FUNCTION: updateIslandStreamFrustum — updates the camera-based view cone used by island streaming.
+    function updateIslandStreamFrustum() {
+      camera.updateMatrixWorld(true);
+      if (freeCameraEnabled && freeViewConeLocked) {
+        streamCameraWorld.compose(freeViewConeOrigin, freeViewConeQuaternion, streamUnitScale);
+        streamCameraInverse.copy(streamCameraWorld).invert();
+        streamProjectionView.multiplyMatrices(camera.projectionMatrix, streamCameraInverse);
+      } else {
+        streamProjectionView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      }
+      streamFrustum.setFromProjectionMatrix(streamProjectionView);
+    }
+
+    // FUNCTION: islandBoundsIntersectStreamView — tests an existing island's bounds against view and range.
+    function islandBoundsIntersectStreamView(collider, streamOrigin, maxDistance = ISLAND_VIEW_DISTANCE, checkFrustum = true) {
+      const info = collider.userData.collider;
+      collider.updateMatrixWorld(true);
+      const height = info.topY - info.bottomY;
+      streamBoundsCenter.set(0, (info.topY + info.bottomY) * .5, 0).applyMatrix4(collider.matrixWorld);
+      const collisionRadius = Math.max(
+        info.solidRadius,
+        Math.hypot(info.gravityRadius, height * .5),
+        height * .5 + info.gravityRadius
+      );
+      const assetRadius = islandGlowEnabled ? info.streamAssetRadius : 0;
+      streamBoundsSphere.set(streamBoundsCenter, Math.max(collisionRadius, height * .5 + 24 + assetRadius));
+      return streamBoundsSphere.center.distanceTo(streamOrigin) - streamBoundsSphere.radius <= maxDistance
+        && (!checkFrustum || streamFrustum.intersectsSphere(streamBoundsSphere));
+    }
+
+    // FUNCTION: islandChunkBoundsIntersectStreamView — predicts a missing island's bounds before creation.
+    function islandChunkBoundsIntersectStreamView(cx, cz, variant, streamOrigin) {
+      const random = seeded(cx, cz, variant);
+      streamBoundsEuler.set(random() * TAU, random() * TAU, random() * TAU);
+      const islandY = WORLD_BOTTOM + WORLD_SPAWN_MARGIN + random() * (WORLD_TOP - WORLD_BOTTOM - WORLD_SPAWN_MARGIN * 2);
+      const seed = random() * 100;
+      const islandScale = 1.35 + random() * 5.05;
+      random();
+      const islandType = 'organic';
+      // Keep the deterministic stream preview in lockstep with createIsland:
+      // consume the three HSL samples before the shell-bottom sample.
+      random(); random(); random();
+      const topY = islandY + .08;
+      let bottomY = islandY - 90 - random() * 120;
+      let topRadius = 0;
+      let sphereCenterY = 0;
+      if (islandType === 'sphere') {
+        topRadius = terrainRadius(0, seed) * islandScale;
+        sphereCenterY = topY - topRadius;
+        bottomY = sphereCenterY - topRadius;
+      } else if (islandType === 'square') {
+        const squareHalfExtent = terrainRadius(0, seed) * islandScale;
+        topRadius = Math.sqrt(2) * squareHalfExtent;
+      } else {
+        for (let i = 0; i < 40; i++) topRadius = Math.max(topRadius, terrainRadius(i / 40 * TAU, seed) * islandScale);
+        // The organic branch also consumes its gradient placement sample.
+        random();
+      }
+      const height = topY - bottomY;
+      streamBoundsCenter.set(0, islandType === 'sphere' ? sphereCenterY : (topY + bottomY) * .5).applyEuler(streamBoundsEuler);
+      streamBoundsCenter.x += cx * CHUNK_SIZE;
+      streamBoundsCenter.y += 0;
+      streamBoundsCenter.z += cz * CHUNK_SIZE;
+      const collisionRadius = Math.max(
+        islandType === 'sphere' ? topRadius + 18 : Math.max(topRadius, height) + 18,
+        Math.hypot(topRadius, height * .5),
+        height * .5 + topRadius
+      );
+      const assetRadius = islandGlowEnabled ? 24 + 184 * islandScale : 0;
+      streamBoundsSphere.set(streamBoundsCenter, Math.max(collisionRadius, height * .5 + 24 + assetRadius));
+      return streamBoundsSphere.center.distanceTo(streamOrigin) - streamBoundsSphere.radius <= ISLAND_VIEW_DISTANCE
+        && streamFrustum.intersectsSphere(streamBoundsSphere);
+    }
+
+    // FUNCTION: streamIslands — loads visible island chunks and removes islands outside the stream view.
+    function streamIslands() {
+      const streamOrigin = freeCameraEnabled && freeViewConeLocked ? freeViewConeOrigin : camera.position;
+      const cx = Math.floor(streamOrigin.x / CHUNK_SIZE);
+      const cz = Math.floor(streamOrigin.z / CHUNK_SIZE);
+      updateIslandStreamFrustum();
+      const needed = new Set();
+      const candidateBoundRadius = islandGlowEnabled ? 1300 : ISLAND_STREAM_BOUND_RADIUS;
+      const streamRange = Math.ceil((ISLAND_VIEW_DISTANCE + candidateBoundRadius + STREAM_RETENTION_DISTANCE) / CHUNK_SIZE) + 1;
+      const playerIslandKey = player.gravitationalIsland?.parent?.userData?.key;
+      for (let x = cx - streamRange; x <= cx + streamRange; x++) {
+        for (let z = cz - streamRange; z <= cz + streamRange; z++) {
+          for (let variant = 0; variant < ISLANDS_PER_CHUNK; variant++) {
+            const key = `${x},${z},${variant}`;
+            const group = chunks.get(key);
+            const visible = group
+              ? islandBoundsIntersectStreamView(group.userData.islandCollider, streamOrigin)
+              : islandChunkBoundsIntersectStreamView(x, z, variant, streamOrigin);
+            const retained = group && !visible
+              && islandBoundsIntersectStreamView(group.userData.islandCollider, streamOrigin, ISLAND_VIEW_DISTANCE + STREAM_RETENTION_DISTANCE, false);
+            if (!visible && !retained && key !== playerIslandKey) continue;
+            needed.add(key);
+            if (group) group.userData.islandCollider.userData.collider.enabled = visible || key === playerIslandKey;
+          }
+        }
+      }
+      for (const group of [...chunks.values()]) if (!needed.has(group.userData.key)) removeIsland(group);
+      for (const key of needed) {
+        if (chunks.has(key)) continue;
+        const [x, z, variant] = key.split(',').map(Number);
+        createIsland(x, z, variant);
+      }
+    }
+
+    // FUNCTION: resolveIslandOverlap — separates newly generated islands to prevent fused fields and geometry.
+    function resolveIslandOverlap(group, collider) {
+      const info = collider.userData.collider;
+      for (let attempt = 0; attempt < 16; attempt++) {
+        collider.updateMatrixWorld(true);
+        islandCenterA.set(0, info.topY, 0).applyMatrix4(collider.matrixWorld);
+        let adjusted = false;
+        for (const otherGroup of chunks.values()) {
+          const otherCollider = otherGroup.userData.islandCollider;
+          if (!otherCollider || otherCollider === collider) continue;
+          const otherInfo = otherCollider.userData.collider;
+          otherCollider.updateMatrixWorld(true);
+          islandCenterB.set(0, otherInfo.topY, 0).applyMatrix4(otherCollider.matrixWorld);
+          const distance = islandCenterA.distanceTo(islandCenterB);
+          const requiredDistance = info.solidRadius + otherInfo.solidRadius;
+          if (distance >= requiredDistance) continue;
+          const verticalDirection = islandCenterA.y >= islandCenterB.y ? 1 : -1;
+          group.position.y += verticalDirection * (requiredDistance - distance + 4);
+          adjusted = true;
+          break;
+        }
+        if (!adjusted) break;
+      }
+    }
+
+    // ========================================================================
+    // 5. SHAPE/OBJECT GENERATION AND STREAMING
+    // ========================================================================
+    // FUNCTION: createShapeChunk — deterministically creates the floating shape set for one chunk.
+    function createShapeChunk(cx, cz) {
+      const key = `${cx},${cz}`;
+      const random = seeded(cx + 701, cz - 401);
+      const count = SHAPES_PER_CHUNK_MIN + Math.floor(random() * (SHAPES_PER_CHUNK_MAX - SHAPES_PER_CHUNK_MIN + 1));
+      const shapes = [];
+      for (let i = 0; i < count; i++) {
+        const position = new THREE.Vector3(
+          cx * CHUNK_SIZE + (random() - .5) * CHUNK_SIZE * .86,
+          WORLD_BOTTOM + WORLD_SPAWN_MARGIN + random() * (WORLD_TOP - WORLD_BOTTOM - WORLD_SPAWN_MARGIN * 2),
+          cz * CHUNK_SIZE + (random() - .5) * CHUNK_SIZE * .86
+        );
+        shapes.push(spawnRandomShape(position, random, key));
+      }
+      shapeChunks.set(key, shapes);
+    }
+
+    // FUNCTION: removeShapeChunk — removes all dynamic shapes belonging to one streamed chunk.
+    function removeShapeChunk(key) {
+      const shapes = shapeChunks.get(key);
+      if (!shapes) return;
+      for (const shape of [...shapes]) removeDynamicObject(shape);
+      shapeChunks.delete(key);
+    }
+
+    // FUNCTION: streamShapes — loads and unloads shape chunks using the active camera view cone.
+    function streamShapes() {
+      const streamOrigin = freeCameraEnabled && freeViewConeLocked ? freeViewConeOrigin : camera.position;
+      const cx = Math.floor(streamOrigin.x / CHUNK_SIZE);
+      const cz = Math.floor(streamOrigin.z / CHUNK_SIZE);
+      const needed = new Set();
+      const streamRange = Math.ceil((ISLAND_VIEW_DISTANCE + SHAPE_STREAM_BOUND_RADIUS + SHAPE_STREAM_RETENTION_DISTANCE) / CHUNK_SIZE) + 1;
+      for (let x = cx - streamRange; x <= cx + streamRange; x++) {
+        for (let z = cz - streamRange; z <= cz + streamRange; z++) {
+          const key = `${x},${z}`;
+          // Shape chunks cover the same vertical range used by their seeded
+          // positions. Admit them only when that conservative chunk bound
+          // intersects the current camera frustum and view distance.
+          streamBoundsCenter.set(x * CHUNK_SIZE, 150, z * CHUNK_SIZE);
+          streamBoundsSphere.set(streamBoundsCenter, SHAPE_STREAM_BOUND_RADIUS);
+          const inRange = streamBoundsSphere.center.distanceTo(streamOrigin) - streamBoundsSphere.radius <= ISLAND_VIEW_DISTANCE;
+          const inView = inRange && streamFrustum.intersectsSphere(streamBoundsSphere);
+          const existing = shapeChunks.has(key);
+          const retained = existing
+            && streamBoundsSphere.center.distanceTo(streamOrigin) - streamBoundsSphere.radius <= ISLAND_VIEW_DISTANCE + SHAPE_STREAM_RETENTION_DISTANCE;
+          if (!inView && !retained) continue;
+          needed.add(key);
+          if (!existing) createShapeChunk(x, z);
+          for (const shape of shapeChunks.get(key)) {
+            shape.userData.streamVisible = inView;
+             shape.userData.collider.enabled = inView;
+          }
+        }
+      }
+      for (const key of [...shapeChunks.keys()]) if (!needed.has(key)) removeShapeChunk(key);
+    }
+
+    // FUNCTION: updateFogRenderCulling — hides assets beyond the fog while leaving streaming state intact.
+    function updateFogRenderCulling() {
+      if (!fogEnabled) {
+        for (const group of chunks.values()) group.visible = true;
+        return;
+      }
+      const fogDistance = sceneFog.far + FOG_RENDER_MARGIN;
+      for (const group of chunks.values()) {
+        const collider = group.userData.islandCollider;
+        if (!collider) continue;
+        const info = collider.userData.collider;
+        collider.updateMatrixWorld(true);
+        const height = info.topY - info.bottomY;
+        streamBoundsCenter.set(0, (info.topY + info.bottomY) * .5, 0).applyMatrix4(collider.matrixWorld);
+        const collisionRadius = Math.max(
+          info.solidRadius,
+          Math.hypot(info.gravityRadius, height * .5),
+          height * .5 + info.gravityRadius
+        );
+        const assetRadius = islandGlowEnabled ? info.streamAssetRadius : 0;
+        const renderRadius = Math.max(collisionRadius, height * .5 + 24 + assetRadius);
+        group.visible = streamBoundsCenter.distanceTo(camera.position) - renderRadius <= fogDistance;
+      }
+      for (const object of objects) {
+        const info = object.userData.collider;
+        let renderRadius = object.userData.renderRadius ?? info?.radius ?? 2;
+        if (object.geometry?.boundingSphere) {
+          const scale = Math.max(object.scale.x, object.scale.y, object.scale.z);
+          renderRadius = Math.max(renderRadius, object.geometry.boundingSphere.radius * scale);
+        }
+        object.getWorldPosition(temp);
+        object.visible = temp.distanceTo(camera.position) - renderRadius <= fogDistance;
+      }
+    }
+
+    // FUNCTION: updateIslandGlows — eases decorative and gravity-activated island glow opacity.
+    function updateIslandGlows(dt) {
+      for (const group of chunks.values()) {
+        if (!group.userData.glowParts) continue;
+        const gravityActive = player.gravitationalIsland === group.userData.islandCollider;
+        group.userData.gravityGlowFade = gravityActive
+          ? Math.min(1, group.userData.gravityGlowFade + dt / 8)
+          : 0;
+        group.userData.glowFade = islandGlowEnabled
+          ? Math.min(1, group.userData.glowFade + dt / 1.4)
+          : Math.max(0, group.userData.glowFade - dt / .8);
+        const t = Math.max(group.userData.glowFade, group.userData.gravityGlowFade);
+        const eased = t * t * (3 - 2 * t);
+        const { islandGlow, islandAura, islandBeacon } = group.userData.glowParts;
+        islandGlow.intensity = 1.35 * eased;
+        islandAura.material.opacity = .16 * eased;
+        islandBeacon.material.opacity = .22 * eased;
+      }
+    }
+
+    function objectIsInActiveGravityField(object, islandCollider) {
+      if (!islandCollider?.userData?.collider) return false;
+      const info = islandCollider.userData.collider;
+      object.getWorldPosition(temp5);
+      collisionMatrix.copy(islandCollider.matrixWorld).invert();
+      collisionLocal.copy(temp5).applyMatrix4(collisionMatrix);
+      if (info.islandType === 'sphere') {
+        gravityLocalDelta.set(collisionLocal.x, collisionLocal.y - (info.sphereCenterY || 0), collisionLocal.z);
+        const distance = gravityLocalDelta.length();
+        return distance >= info.sphereRadius - player.radius * 2 && distance <= info.gravityRadius;
+      }
+      const heightAbovePlatform = collisionLocal.y - info.topY;
+      if (heightAbovePlatform < -player.radius * 2) return false;
+      return Math.hypot(collisionLocal.x, collisionLocal.z, Math.max(0, heightAbovePlatform)) <= info.gravityRadius;
+    }
+
+    function updateShapeGravityGlows(dt) {
+      const activeIsland = player.gravitationalIsland;
+      const objectiveTarget = findFantasyObjectiveTarget();
+      if (activeIsland) activeIsland.updateMatrixWorld(true);
+      for (const object of objects) {
+        const gravityGlow = object.userData.gravityGlow;
+        if (!gravityGlow) continue;
+        const affected = object === objectiveTarget
+          && Boolean(activeIsland)
+          && !object.userData.fading
+          && objectIsInActiveGravityField(object, activeIsland);
+        gravityGlow.fade = affected
+          ? Math.min(1, gravityGlow.fade + dt / .65)
+          : Math.max(0, gravityGlow.fade - dt / .45);
+        object.getWorldPosition(temp5);
+        gravityGlow.sprite.position.copy(temp5);
+        const eased = gravityGlow.fade * gravityGlow.fade * (3 - 2 * gravityGlow.fade);
+        gravityGlow.sprite.material.opacity = .58 * eased;
+        gravityGlow.sprite.scale.setScalar(gravityGlow.baseScale * (1 + eased * .08));
+        gravityGlow.sprite.visible = eased > .002;
+      }
+    }
+
+    // FUNCTION: triggerObjectiveShapeGlow — highlights the nearest valid
+    // objective when the player completes an island landing.
+    function triggerObjectiveShapeGlow() {
+      const target = findFantasyObjectiveTarget();
+      const glow = target?.userData.objectiveGlow;
+      if (glow) glow.remaining = OBJECTIVE_GLOW_DURATION;
+    }
+
+    // FUNCTION: updateObjectiveShapeGlows — fades objective visibility over
+    // the same eight-second window used by the island gravity glow ramp.
+    function updateObjectiveShapeGlows(dt) {
+      for (const object of objects) {
+        const glow = object.userData.objectiveGlow;
+        if (!glow) continue;
+        glow.remaining = Math.max(0, glow.remaining - dt);
+        const fade = THREE.MathUtils.clamp(glow.remaining / OBJECTIVE_GLOW_DURATION, 0, 1);
+        const eased = fade * fade * (3 - 2 * fade);
+        object.getWorldPosition(temp5);
+        glow.sprite.position.copy(temp5);
+        glow.sprite.material.opacity = .78 * eased;
+        glow.sprite.visible = eased > .002;
+      }
+    }
+
+    // ========================================================================
+    // 6. PLAYER, AFTERIMAGES, DEBUG TOOLS, AND INPUT
+    // ========================================================================
+    const spawnPosition = new THREE.Vector3(0, 240, 0);
+    const player = {
+      position: spawnPosition.clone(),
+      velocity: new THREE.Vector3(),
+      gravity: new THREE.Vector3(),
+      gravityUp: UP.clone(),
+      gravityUpTarget: UP.clone(),
+      gravitationalIsland: null,
+      radius: 1.25,
+      grounded: false,
+      driveTime: 0
+    };
+    const marbleMaterial = new THREE.MeshBasicMaterial({ color: 0xa9c4d6 });
+    const marble = new THREE.Mesh(new THREE.SphereGeometry(player.radius, 32, 20), marbleMaterial);
+    scene.add(marble);
+
+    const autonomousField = new THREE.Group();
+    autonomousField.frustumCulled = false;
+    scene.add(autonomousField);
+    const autonomousMarbles = [];
+
+    // FUNCTION: createAutonomousMarbles — creates distant non-interactive marbles and their trails.
+    function createAutonomousMarbles() {
+      const palette = [new THREE.Color(0xff334d), new THREE.Color(0x43ff70), new THREE.Color(0x4e7dff)];
+      for (let i = 0; i < AUTONOMOUS_MARBLE_COUNT; i++) {
+        const baseColor = palette[Math.floor(hash(i, 61) * palette.length)];
+        const trailPositions = new Float32Array(AUTONOMOUS_TRAIL_POINTS * 3);
+        const trailColors = new Float32Array(AUTONOMOUS_TRAIL_POINTS * 3);
+        for (let point = 0; point < AUTONOMOUS_TRAIL_POINTS; point++) {
+          const fade = 1 - point / (AUTONOMOUS_TRAIL_POINTS - 1);
+          trailColors[point * 3] = baseColor.r * fade;
+          trailColors[point * 3 + 1] = baseColor.g * fade;
+          trailColors[point * 3 + 2] = baseColor.b * fade;
+        }
+        const trailGeometry = new LineGeometry();
+        trailGeometry.setPositions(Array.from(trailPositions));
+        trailGeometry.setColors(Array.from(trailColors));
+        const trailMaterial = new LineMaterial({
+          vertexColors: true,
+          transparent: true,
+          opacity: .28,
+          depthWrite: false,
+          fog: false,
+          blending: THREE.AdditiveBlending,
+          linewidth: 7.5 + hash(i, 67) * 6.5,
+          worldUnits: true
+        });
+        trailMaterial.resolution.set(innerWidth, innerHeight);
+        const trail = new Line2(trailGeometry, trailMaterial);
+        trail.frustumCulled = false;
+        trail.renderOrder = -2;
+        const invisibleMarble = new THREE.Mesh(
+          new THREE.SphereGeometry(1.6, 8, 6),
+          new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })
+        );
+        invisibleMarble.visible = false;
+        autonomousField.add(trail, invisibleMarble);
+        autonomousMarbles.push({
+          trail,
+          invisibleMarble,
+          trailPoints: Array.from({ length: AUTONOMOUS_TRAIL_POINTS }, () => new THREE.Vector3()),
+          position: new THREE.Vector3(),
+          radius: THREE.MathUtils.lerp(AUTONOMOUS_MIN_RADIUS, AUTONOMOUS_MAX_RADIUS, hash(i, 62)),
+          speed: 70 + hash(i, 66) * 95,
+          steering: new THREE.Vector3(),
+          velocity: new THREE.Vector3(),
+          steerTimer: 0,
+          trailTimer: 0
+        });
+        const state = autonomousMarbles[autonomousMarbles.length - 1];
+        const initialAngle = hash(i, 64) * TAU;
+        const initialPosition = new THREE.Vector3(
+          Math.cos(initialAngle) * state.radius,
+          (hash(i, 65) * 2 - 1) * 650,
+          Math.sin(initialAngle) * state.radius
+        );
+        state.position.copy(initialPosition).add(player.position);
+        state.velocity.set(hash(i, 68) - .5, hash(i, 69) - .5, hash(i, 70) - .5).normalize().multiplyScalar(state.speed);
+        for (const point of state.trailPoints) point.copy(initialPosition);
+        for (const point of state.trailPoints) point.add(player.position);
+        invisibleMarble.position.copy(state.position);
+        for (let point = 0; point < AUTONOMOUS_TRAIL_POINTS; point++) {
+          trailPositions[point * 3] = state.position.x;
+          trailPositions[point * 3 + 1] = state.position.y;
+          trailPositions[point * 3 + 2] = state.position.z;
+        }
+        trailGeometry.setPositions(Array.from(trailPositions));
+        trail.computeLineDistances();
+      }
+    }
+
+    // FUNCTION: updateAutonomousMarbles — advances distant marble paths, recentering them around the player.
+    function updateAutonomousMarbles(dt) {
+      const center = freeCameraEnabled ? freeCameraPosition : player.position;
+      for (const marbleState of autonomousMarbles) {
+        const relativeToCenter = temp.copy(marbleState.position).sub(center);
+        const distanceFromCenter = relativeToCenter.length();
+        if (distanceFromCenter < AUTONOMOUS_MIN_RADIUS * .72 || distanceFromCenter > AUTONOMOUS_RECENTER_DISTANCE) {
+          const angle = Math.random() * TAU;
+          const radius = THREE.MathUtils.lerp(AUTONOMOUS_MIN_RADIUS, AUTONOMOUS_MAX_RADIUS, Math.random());
+          marbleState.position.copy(center).add(new THREE.Vector3(
+            Math.cos(angle) * radius,
+            (Math.random() * 2 - 1) * 650,
+            Math.sin(angle) * radius
+          ));
+          for (const point of marbleState.trailPoints) point.copy(marbleState.position);
+          marbleState.velocity.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize().multiplyScalar(marbleState.speed);
+        }
+        marbleState.steerTimer -= dt;
+        if (marbleState.steerTimer <= 0) {
+          marbleState.steerTimer = 1.2 + Math.random() * 2.6;
+          marbleState.steering.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize();
+        }
+        marbleState.velocity.addScaledVector(marbleState.steering, dt * 34);
+        relativeToCenter.copy(marbleState.position).sub(center);
+        const shellDistance = relativeToCenter.length();
+        if (shellDistance < AUTONOMOUS_MIN_RADIUS + 160) {
+          marbleState.velocity.addScaledVector(relativeToCenter.normalize(), dt * 260);
+        } else if (shellDistance > AUTONOMOUS_MAX_RADIUS - 160) {
+          marbleState.velocity.addScaledVector(relativeToCenter.normalize(), -dt * 260);
+        }
+        if (marbleState.velocity.length() > marbleState.speed * 1.35) marbleState.velocity.setLength(marbleState.speed * 1.35);
+        marbleState.position.addScaledVector(marbleState.velocity, dt);
+        const worldPosition = marbleState.position;
+        marbleState.trailTimer += dt;
+        while (marbleState.trailTimer >= AUTONOMOUS_TRAIL_TICK) {
+          marbleState.trailTimer -= AUTONOMOUS_TRAIL_TICK;
+          for (let i = AUTONOMOUS_TRAIL_POINTS - 1; i > 0; i--) marbleState.trailPoints[i].copy(marbleState.trailPoints[i - 1]);
+          marbleState.trailPoints[0].copy(worldPosition);
+        }
+        marbleState.trailPoints[0].lerp(worldPosition, THREE.MathUtils.clamp(dt / AUTONOMOUS_TRAIL_TICK, 0, 1));
+        const positions = [];
+        for (let i = 0; i < AUTONOMOUS_TRAIL_POINTS; i++) {
+          const point = marbleState.trailPoints[i];
+          positions.push(point.x, point.y, point.z);
+        }
+        marbleState.trail.geometry.setPositions(positions);
+        marbleState.trail.computeLineDistances();
+        marbleState.invisibleMarble.position.copy(worldPosition);
+      }
+    }
+
+    createAutonomousMarbles();
+
+    // Batch afterimages into one instanced draw to avoid 72 transparent draw calls.
+    const afterimageGeometry = new THREE.SphereGeometry(player.radius, 12, 8);
+    const afterimageMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 1, depthWrite: false, blending: THREE.NormalBlending });
+    afterimageMaterial.onBeforeCompile = shader => {
+      shader.vertexShader = shader.vertexShader
+        .replace('void main() {', 'attribute float instanceOpacity;\nvarying float vInstanceOpacity;\nvoid main() {')
+        .replace('#include <color_vertex>', '#include <color_vertex>\n        vInstanceOpacity = instanceOpacity;');
+      shader.fragmentShader = shader.fragmentShader
+        .replace('void main() {', 'varying float vInstanceOpacity;\nvoid main() {')
+        .replace('#include <color_fragment>', '#include <color_fragment>\n        diffuseColor.a *= vInstanceOpacity;');
+    };
+    const afterimageGroup = new THREE.Group();
+    afterimageGroup.visible = false;
+    afterimageGroup.frustumCulled = false;
+    const afterimageMesh = new THREE.InstancedMesh(afterimageGeometry, afterimageMaterial, AFTERIMAGE_POOL_SIZE);
+    afterimageMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    afterimageMesh.frustumCulled = false;
+    afterimageMesh.renderOrder = 3;
+    const afterimageOpacities = new THREE.InstancedBufferAttribute(new Float32Array(AFTERIMAGE_POOL_SIZE), 1);
+    afterimageGeometry.setAttribute('instanceOpacity', afterimageOpacities);
+    const afterimageTransform = new THREE.Object3D();
+    const afterimagePool = [];
+    for (let i = 0; i < AFTERIMAGE_POOL_SIZE; i++) {
+      const sphere = { index: i, position: new THREE.Vector3(), age: 0, maxOpacity: 0, active: false };
+      afterimagePool.push(sphere);
+      afterimageOpacities.setX(i, 0);
+      afterimageTransform.position.set(0, 0, 0);
+      afterimageTransform.scale.setScalar(0);
+      afterimageTransform.updateMatrix();
+      afterimageMesh.setMatrixAt(i, afterimageTransform.matrix);
+    }
+    afterimageMesh.instanceMatrix.needsUpdate = true;
+    afterimageOpacities.needsUpdate = true;
+    afterimageGroup.add(afterimageMesh);
+    scene.add(afterimageGroup);
+    let afterimageTick = 0;
+    let afterimageCursor = 0;
+
+    // FUNCTION: updateAfterimageInstance - writes one pooled afterimage into the instanced batch.
+    function updateAfterimageInstance(sphere, opacity) {
+      afterimageTransform.position.copy(sphere.position);
+      afterimageTransform.scale.setScalar(opacity > 0 ? .92 : 0);
+      afterimageTransform.updateMatrix();
+      afterimageMesh.setMatrixAt(sphere.index, afterimageTransform.matrix);
+      afterimageOpacities.setX(sphere.index, opacity);
+    }
+
+    // FUNCTION: spawnAfterimage — places one stationary marble afterimage behind the player.
+    function spawnAfterimage(speed) {
+      const sphere = afterimagePool[afterimageCursor];
+      afterimageCursor = (afterimageCursor + 1) % AFTERIMAGE_POOL_SIZE;
+      const direction = temp5.copy(player.velocity).normalize();
+      const spawnGap = player.radius * 2.2;
+      sphere.position.copy(player.position).addScaledVector(direction, -spawnGap);
+      sphere.age = 0;
+      sphere.maxOpacity = THREE.MathUtils.clamp((speed - AFTERIMAGE_SPEED_THRESHOLD) / (AFTERIMAGE_MAX_SPEED - AFTERIMAGE_SPEED_THRESHOLD), 0, 1) * .05;
+      sphere.active = true;
+      updateAfterimageInstance(sphere, sphere.maxOpacity);
+    }
+
+    // FUNCTION: updateFlightTrail — ticks, fades, and counts speed-gated player afterimages.
+    function updateFlightTrail(dt, flightMode) {
+      const speed = player.velocity.length();
+      // Keep the pooled batch synchronized with the configurable marble color
+      // without creating a material or draw call per afterimage.
+      afterimageMaterial.color.copy(marble.material.color);
+      // Continue recording the trail through a vertical world rebase so the
+      // afterimage sequence does not break at the streaming boundary.
+      const boundaryContinuation = boundaryEffectStrength > .001 && speed >= AFTERIMAGE_SPEED_THRESHOLD;
+      const enabled = (flightMode || boundaryContinuation) && speed >= AFTERIMAGE_SPEED_THRESHOLD;
+      if (enabled) {
+        afterimageTick += dt;
+        while (afterimageTick >= AFTERIMAGE_TICK) {
+          spawnAfterimage(speed);
+          afterimageTick -= AFTERIMAGE_TICK;
+        }
+      } else {
+        afterimageTick = 0;
+      }
+      let activeCount = 0;
+      for (const sphere of afterimagePool) {
+        if (!sphere.active) {
+          updateAfterimageInstance(sphere, 0);
+          continue;
+        }
+        sphere.age += dt;
+        const fade = THREE.MathUtils.clamp(1 - sphere.age / AFTERIMAGE_LIFETIME, 0, 1);
+        updateAfterimageInstance(sphere, sphere.maxOpacity * fade);
+        if (fade <= 0) sphere.active = false;
+        else activeCount++;
+      }
+      afterimageMesh.instanceMatrix.needsUpdate = true;
+      afterimageOpacities.needsUpdate = true;
+      afterimageGroup.visible = activeCount > 0;
+    }
+
+    // FUNCTION: updateBlurMarkerVisibility — toggles star, ribbon, and autonomous markers for GBlur.
+    function updateBlurMarkerVisibility() {
+      const markersVisible = !focusBlurEnabled;
+      particleField.visible = markersVisible;
+      ribbonField.visible = markersVisible;
+      autonomousField.visible = markersVisible;
+    }
+
+    // A wrong objective interaction re-enters the GBlur state. It remains
+    // active until the existing debug G toggle or another game rule clears it.
+    function activateBlurFromWrongGoal() {
+      focusBlurEnabled = true;
+      focusRangePass.enabled = true;
+      updateBlurMarkerVisibility();
+    }
+
+    // Dynamic non-goal pickups still clear an already active GBlur state.
+    function deactivateBlurFromSolidObject() {
+      focusBlurEnabled = false;
+      focusRangePass.enabled = false;
+      updateBlurMarkerVisibility();
+    }
+
+    let islandGlowEnabled = false;
+    let focusBlurEnabled = false;
+    let fogEnabled = true;
+    let fullbrightEnabled = true;
+    let cameraCollisionHit = false;
+    const spawnFrameQuaternion = new THREE.Quaternion();
+    const cameraVignette = document.querySelector('#camera-vignette');
+    const boundaryGrain = document.querySelector('#boundary-grain');
+    const signalStaticOverlay = document.querySelector('#signal-static');
+    const signalLostScreen = document.querySelector('#signal-lost-screen');
+    const signalLostCount = document.querySelector('#signal-lost-count');
+    let fantasyStaticLevel = 0;
+    let fantasySignalLost = false;
+    let debug;
+
+    const keys = new Set();
+    let jumpQueued = false;
+    let cameraYaw = 0;
+    let cameraPitch = .34;
+    let cameraDistance = 13;
+    let freeCameraEnabled = false;
+    let freeCameraYaw = 0;
+    let freeCameraPitch = 0;
+    let cameraGravityActive = false;
+    let cameraExitBlend = 0;
+    let freeViewConeLocked = false;
+    const freeViewConeOrigin = new THREE.Vector3();
+    const freeViewConeDirection = new THREE.Vector3(0, 0, -1);
+    const freeViewConeQuaternion = new THREE.Quaternion();
+
+    debug = createDebugSystem({
+      THREE,
+      scene,
+      camera,
+      player,
+      marble,
+      colliders,
+      chunks,
+      afterimagePool,
+      viewDistance: ISLAND_VIEW_DISTANCE,
+      streamBound: ISLAND_STREAM_BOUND_RADIUS,
+      afterimagePoolSize: AFTERIMAGE_POOL_SIZE,
+      viewConeEdges: [
+        [0, 1], [1, 2], [2, 3], [3, 0],
+        [4, 5], [5, 6], [6, 7], [7, 4],
+        [0, 4], [1, 5], [2, 6], [3, 7]
+      ],
+      getState: () => ({
+        camera,
+        cameraDistance,
+        freeCameraEnabled,
+        freeViewConeLocked,
+        freeViewConeOrigin,
+        freeViewConeQuaternion,
+        cameraCollisionHit,
+        islandGlowEnabled,
+        focusBlurEnabled,
+        fogEnabled,
+        fullbrightEnabled,
+        spawnPosition,
+        spawnFrameQuaternion,
+        keys,
+        fantasyGoalType,
+        fantasyGoalWireframe,
+        fantasyGoalColor: fantasy.state.goal?.color ?? 0xffffff,
+        fantasyGoalColorIndex: fantasy.state.goal?.colorIndex ?? null,
+        fantasyGoalDistance: fantasy.state.goalDistance,
+        fantasyGoalBpm: fantasy.state.goalBpm,
+        fantasyGoalVisible: fantasy.state.goalVisible,
+        fantasyGoalFiltered: fantasy.state.goalFiltered,
+        fantasyGoalState,
+        fantasyGoalMatchCount: fantasyObjectiveMatchCount,
+        fantasyGoalColorMode: !fantasyDisplayModeMatchesGoal()
+          ? 'TRACKING OFF'
+          : fantasyTintOverridesColorMatching() ? 'TYPE/MODE' : 'TYPE/MODE/COLOR',
+        fantasyGoalColorMatch: fantasy.state.goalColorMatch,
+        fantasyGoalModeMatch: fantasyDisplayModeMatchesGoal(),
+        fantasyStaticLevel,
+        fantasySignalLost,
+        fantasyShapesFound: fantasyGoalCount,
+        fantasyImuReceived: fantasy.state.imuReceived,
+        fantasyImuShakeEnergy: fantasy.state.imuShakeEnergy,
+        fantasyPhotocellMode: fantasy.state.photocellMode,
+        fantasyPhotocellLight: fantasy.state.light,
+        fantasyPhotocellLightReceived: fantasy.state.lightReceived,
+        fantasyPhotocellInterference: fantasy.state.photocellInterference,
+        fantasyPhotocellSaturationInterference: fantasy.state.photocellSaturationInterference,
+        fantasyPhotocellOpacityInterference: fantasy.state.photocellOpacityInterference,
+        fantasyShapeDisplayMode: fantasy.state.shapeDisplayMode,
+        fantasyColorFilter: fantasy.state.colorFilterName,
+        fantasyColorFilterTransition: fantasy.state.colorFilterTransition,
+        fantasyPot: fantasy.state.pot,
+        fantasyPotReceived: fantasy.state.potReceived,
+        fantasyPotZone: fantasy.state.colorFilterIndex === null ? null : FANTASY_COLOR_ZONE_COUNT - fantasy.state.colorFilterIndex,
+        fantasyPotAll: fantasy.state.colorFilterAll,
+        fantasyPotColor: fantasy.state.colorFilterName,
+        fantasySerialConnected: fantasy.state.serialConnected,
+        fantasySerialSynchronized: fantasy.state.serialSynchronized,
+        fantasyGoalId: fantasy.state.goalId,
+        fantasyPicoGoalId: fantasy.state.picoGoalId,
+        fantasyPicoGoalColor: fantasy.state.picoGoalColor,
+        fantasyPicoGoalColorIndex: fantasy.state.picoGoalColorIndex
+      })
+    });
+
+    // Fantasy hardware/peripheral bridge. It is intentionally isolated from
+    // movement and collision code so Pico/mobile inputs can evolve separately.
+    const fantasy = createFantasyController({
+      renderer,
+      composer,
+      camera,
+      player,
+      getGoalTelemetry: () => {
+        if (!fantasyGoalType) return { proximity: 0, goalDistance: null, goalBpm: 50, goalVisible: false, goalFiltered: false, goalColorMatch: true, goalModeMatch: false, staticLevel: fantasyStaticLevel, shapesFound: fantasyGoalCount, signalLost: fantasySignalLost };
+        const goalModeMatch = fantasyDisplayModeMatchesGoal();
+        const target = goalModeMatch ? findFantasyObjectiveTarget() : null;
+        target?.getWorldPosition(temp);
+        const nearestDistance = target ? player.position.distanceTo(temp) : Infinity;
+        const goalColorIndex = Number.isInteger(fantasy.state.goal?.colorIndex)
+          ? fantasy.state.goal.colorIndex
+          : fantasyPastelColorIndex(fantasy.state.goal?.color);
+        const goalColorMatch = !fantasy.state.potReceived
+          || fantasy.state.colorFilterAll
+          || fantasy.state.colorFilterIndex === null
+          || (goalColorIndex >= 0 && goalColorIndex === fantasy.state.colorFilterIndex);
+        // The potentiometer changes the rendered tint of every shape. It no
+        // longer filters the objective or disables any shape collider.
+        const goalFiltered = false;
+        const proximity = Number.isFinite(nearestDistance)
+          ? THREE.MathUtils.clamp(1 - nearestDistance / 1000, 0, 1)
+          : 0;
+        // The Pico uses proximity for tempo only: 50 BPM at 1000+ world
+        // units, a progressive ramp through the visible range, and a
+        // continuous tone inside the 100-unit near zone.
+        const goalBpm = Number.isFinite(nearestDistance)
+          ? nearestDistance <= 100
+            ? 500
+            : nearestDistance >= 1000
+              ? 50
+              : Math.round(50 + THREE.MathUtils.clamp(proximity / 0.9, 0, 1) * 450)
+          : 50;
+        return {
+          proximity,
+          goalDistance: Number.isFinite(nearestDistance) ? nearestDistance : null,
+          goalBpm,
+          goalVisible: Number.isFinite(nearestDistance),
+          goalFiltered,
+          goalColorMatch,
+          goalModeMatch,
+          staticLevel: fantasyStaticLevel,
+          shapesFound: fantasyGoalCount,
+          signalLost: fantasySignalLost,
+          goalFilterIndex: Number.isInteger(fantasy.state.colorFilterIndex)
+            ? fantasy.state.colorFilterIndex
+            : -1
+        };
+      }
+    });
+    // Expose the bridge for quick prototyping from DevTools while the hardware
+    // protocol and goal-selection rules are still being designed.
+    window.fantasy = fantasy;
+
+    // Objective shapes are a deliberately small vocabulary. Legacy geometry
+    // remains available in the playspace, but its old names are never chosen
+    // as objectives.
+    const fantasyGoalTypes = [
+      'pyramid',
+      'cylinder',
+      'cube',
+      'cone',
+      'flat-rectangular-prism',
+      'triangular-prism',
+      'octahedron',
+      'sphere'
+    ];
+    const fantasyGoalLabels = {
+      pyramid: 'Pyramid',
+      cylinder: 'Cylinder',
+      cube: 'Cube',
+      cone: 'Cone',
+      'flat-rectangular-prism': 'Flat Rectangular Prism',
+      'triangular-prism': 'Triangular Prism',
+      octahedron: 'Octahedron',
+      sphere: 'Sphere'
+    };
+    // Pastel ROYGBIV colors built from soft cyan/yellow/magenta mixtures.
+    // The order remains important: the potentiometer still traverses the
+    // seven ROYGBIV zones from violet at the low end to red at the high end.
+    const fantasyPastelColors = [
+      0xe85a6a, // red: magenta + yellow
+      0xed9147, // orange: magenta + yellow
+      0xffd83d, // yellow
+      0x7bd67e, // green: cyan + yellow
+      0x4ebbe5, // blue: cyan
+      0x7889df, // indigo: cyan + magenta
+      0xbd63d2  // violet: magenta
+    ];
+    const fantasyRoygbivNames = ['RED', 'ORANGE', 'YELLOW', 'GREEN', 'BLUE', 'INDIGO', 'VIOLET'];
+    const FANTASY_COLOR_ZONE_COUNT = fantasyPastelColors.length;
+    const FANTASY_COLOR_ZONE_WIDTH = 1 / FANTASY_COLOR_ZONE_COUNT;
+    const FANTASY_POT_MAX = 1010;
+    const FANTASY_COLOR_DEADBAND = .035;
+    const FANTASY_COLOR_STABLE_MS = 240;
+    let fantasyGoalType = null;
+    let fantasyGoalWireframe = false;
+    let fantasyGoalPreviousType = null;
+    let fantasyGoalPreviousWireframe = null;
+    let fantasyGoalPreviousColorIndex = null;
+    let fantasyGoalCount = 0;
+    let fantasyGoalState = 'SEARCHING';
+    let fantasyObjectiveTarget = null;
+    let fantasyObjectiveMatchCount = 0;
+    const OBJECTIVE_GLOW_DURATION = 8;
+    let fantasyColorFilterIndex = null;
+    let fantasyColorCandidateIndex = null;
+    let fantasyColorCandidateSince = 0;
+    const fantasyDisplayColor = new THREE.Color();
+    const fantasyIncomingDisplayColor = new THREE.Color();
+    const fantasyPhotocellHsl = { h: 0, s: 0, l: 0 };
+
+    function addFantasyStatic(amount) {
+      if (fantasySignalLost) return;
+      fantasyStaticLevel = THREE.MathUtils.clamp(fantasyStaticLevel + amount, 0, 1);
+      if (fantasyStaticLevel >= 1) {
+        fantasyStaticLevel = 1;
+        fantasySignalLost = true;
+        player.velocity.set(0, 0, 0);
+      }
+    }
+
+    function updateFantasySignalState(dt) {
+      if (!fantasySignalLost && fantasy.state.serialSynchronized && fantasy.state.imuReceived) {
+        // Passive buildup accelerates as more objective rounds are found.
+        const buildupRate = 0.004 + Math.min(0.020, fantasyGoalCount * 0.0014);
+        fantasyStaticLevel = THREE.MathUtils.clamp(fantasyStaticLevel + buildupRate * dt, 0, 1);
+        if (fantasy.state.imuShakeEnergy > 0.01) {
+          fantasyStaticLevel = THREE.MathUtils.clamp(
+            fantasyStaticLevel - fantasy.state.imuShakeEnergy * 0.95 * dt,
+            0,
+            1
+          );
+        }
+        if (fantasyStaticLevel >= 1) {
+          fantasyStaticLevel = 1;
+          fantasySignalLost = true;
+          player.velocity.set(0, 0, 0);
+        }
+      }
+      signalStaticOverlay.style.opacity = fantasyStaticLevel.toFixed(3);
+      signalLostScreen.hidden = !fantasySignalLost;
+      signalLostCount.textContent = `SHAPES FOUND: ${fantasyGoalCount}`;
+    }
+
+    function fantasyPastelColorIndex(hex) {
+      return fantasyPastelColors.indexOf(hex);
+    }
+
+    function fantasyColorZone(value) {
+      // The physical dial is intentionally reversed: 0 is violet and the
+      // calibrated upper limit is red.
+      return Math.min(
+        FANTASY_COLOR_ZONE_COUNT - 1,
+        Math.max(0, FANTASY_COLOR_ZONE_COUNT - 1 - Math.floor(value * FANTASY_COLOR_ZONE_COUNT))
+      );
+    }
+
+    function fantasyColorZoneIsStable(value, zone) {
+      const low = 1 - (zone + 1) * FANTASY_COLOR_ZONE_WIDTH;
+      const high = 1 - zone * FANTASY_COLOR_ZONE_WIDTH;
+      const stableLow = low === 0 ? low : low + FANTASY_COLOR_DEADBAND;
+      const stableHigh = high === 1 ? high : high - FANTASY_COLOR_DEADBAND;
+      return value >= stableLow && value <= stableHigh;
+    }
+
+    function commitFantasyColorFilter(zone) {
+      fantasyColorFilterIndex = zone;
+      fantasyColorCandidateIndex = null;
+      fantasyColorCandidateSince = 0;
+      fantasy.state.colorFilterIndex = zone;
+      fantasy.state.colorFilterName = fantasyRoygbivNames[zone];
+      fantasy.state.colorFilterAll = false;
+      fantasy.state.colorFilterIncomingIndex = null;
+      const filterColor = fantasyPastelColors[zone];
+      document.dispatchEvent(new CustomEvent('fantasy-color-filter-changed', {
+        detail: { index: zone, name: fantasyRoygbivNames[zone], color: filterColor }
+      }));
+    }
+
+    // FUNCTION: updateFantasyColorFilter — gives the potentiometer a stable
+    // CYM-zone filter while allowing a crossfade transition between zones.
+    function updateFantasyColorFilter(dt, nowMs) {
+      if (!fantasy.state.potReceived) return;
+      const calibratedPot = THREE.MathUtils.clamp(Number(fantasy.state.pot) || 0, 0, FANTASY_POT_MAX);
+      const value = calibratedPot / FANTASY_POT_MAX;
+      const rawZone = fantasyColorZone(value);
+
+      // The two physical endpoints are neutral inspection positions: every
+      // shape is visible and collidable, regardless of its color.
+      const atAllColorsEndpoint = calibratedPot <= 2 || calibratedPot >= FANTASY_POT_MAX - 2;
+      if (atAllColorsEndpoint) {
+        const wasAllColors = fantasy.state.colorFilterAll;
+        fantasyColorFilterIndex = null;
+        fantasyColorCandidateIndex = null;
+        fantasyColorCandidateSince = 0;
+        fantasy.state.colorFilterIndex = null;
+        fantasy.state.colorFilterName = 'ALL';
+        fantasy.state.colorFilterAll = true;
+        fantasy.state.colorFilterIncomingIndex = null;
+        fantasy.state.colorFilterTransition = 0;
+        for (const object of objects) {
+          if (!object.userData.shapeType || !object.userData.collider) continue;
+          const baseOpacity = object.userData.baseOpacity ?? SHAPE_OPACITY;
+          object.material.opacity += (baseOpacity - object.material.opacity) * Math.min(1, dt * 10);
+          if (object.userData.logicalColor) object.material.color.copy(object.userData.logicalColor);
+          object.userData.colorFiltered = false;
+          object.userData.collider.enabled = object.userData.streamVisible !== false;
+        }
+        if (!wasAllColors) {
+          document.dispatchEvent(new CustomEvent('fantasy-color-filter-changed', {
+            detail: { index: null, name: 'ALL', color: null, allColors: true }
+          }));
+        }
+        return;
+      }
+
+      if (fantasy.state.colorFilterAll) {
+        fantasy.state.colorFilterAll = false;
+        fantasyColorFilterIndex = null;
+      }
+      if (fantasyColorFilterIndex === null) commitFantasyColorFilter(rawZone);
+
+      let transition = 0;
+      let committedThisFrame = false;
+      if (rawZone !== fantasyColorFilterIndex) {
+        fantasy.state.colorFilterIncomingIndex = rawZone;
+        const stable = fantasyColorZoneIsStable(value, rawZone);
+        if (fantasyColorCandidateIndex !== rawZone) {
+          fantasyColorCandidateIndex = rawZone;
+          fantasyColorCandidateSince = stable ? nowMs : 0;
+        } else if (!stable) {
+          fantasyColorCandidateSince = 0;
+        } else if (fantasyColorCandidateSince === 0) {
+          fantasyColorCandidateSince = nowMs;
+        } else if (nowMs - fantasyColorCandidateSince >= FANTASY_COLOR_STABLE_MS) {
+          commitFantasyColorFilter(rawZone);
+          committedThisFrame = true;
+        }
+        if (!committedThisFrame) {
+          const activeCenter = 1 - (fantasyColorFilterIndex + .5) * FANTASY_COLOR_ZONE_WIDTH;
+          transition = THREE.MathUtils.clamp(
+            Math.abs(value - activeCenter) / (FANTASY_COLOR_ZONE_WIDTH * .72),
+            0,
+            1
+          );
+        }
+      } else {
+        fantasyColorCandidateIndex = null;
+        fantasyColorCandidateSince = 0;
+        fantasy.state.colorFilterIncomingIndex = null;
+      }
+      fantasy.state.colorFilterTransition = transition;
+
+      const transitioning = transition > 0;
+      fantasyDisplayColor.setHex(fantasyPastelColors[fantasyColorFilterIndex]);
+      if (transitioning && fantasy.state.colorFilterIncomingIndex !== null) {
+        fantasyIncomingDisplayColor.setHex(fantasyPastelColors[fantasy.state.colorFilterIncomingIndex]);
+        fantasyDisplayColor.lerp(fantasyIncomingDisplayColor, transition);
+      }
+      for (const object of objects) {
+        if (!object.userData.shapeType || !object.userData.collider) continue;
+        const baseOpacity = object.userData.baseOpacity ?? SHAPE_OPACITY;
+        const targetOpacity = baseOpacity;
+        object.material.opacity += (targetOpacity - object.material.opacity) * Math.min(1, dt * 10);
+        object.material.color.copy(fantasyDisplayColor);
+        object.userData.colorFiltered = false;
+        object.userData.collider.enabled = object.userData.streamVisible !== false;
+      }
+    }
+
+    function fantasyObjectMatchesGoal(object) {
+      if (!fantasyGoalType || !fantasy.state.goal || !object || object.userData.shapeType !== fantasyGoalType) return false;
+      // The toggle controls the mode actually displayed in the playspace.
+      // Use that displayed mode for tracking; the original per-object mode is
+      // retained only as spawn metadata and must not reject a visible match.
+      const objectWireframe = Boolean(fantasy.state.shapeDisplayWireframe);
+      if (objectWireframe !== fantasyGoalWireframe) return false;
+      // Once a potentiometer zone tints every shape, the rendered color no
+      // longer identifies an individual object. In that mode, every object
+      // with the correct type and solid/wireframe mode is a valid objective.
+      if (fantasyTintOverridesColorMatching()) return true;
+      const goalColorIndex = Number.isInteger(fantasy.state.goal.colorIndex)
+        ? fantasy.state.goal.colorIndex
+        : fantasyPastelColorIndex(fantasy.state.goal.color);
+      const objectColorIndex = Number.isInteger(object.userData.colorIndex)
+        ? object.userData.colorIndex
+        : fantasyPastelColorIndex(object.userData.logicalColor?.getHex?.() ?? object.material?.color?.getHex?.());
+      if (goalColorIndex >= 0 && objectColorIndex >= 0) {
+        return objectColorIndex === goalColorIndex;
+      }
+      return (object.userData.logicalColor?.getHex?.() ?? object.material?.color?.getHex?.() ?? -1)
+        === fantasy.state.goal.color;
+    }
+
+    // The photocell selects one interference system per round. SATURATION
+    // mode makes bright light wash shapes toward grey; covering the sensor
+    // restores color. OPACITY mode makes darkness hide shapes; more light
+    // restores their original opacity. They are intentionally exclusive.
+    function updateFantasyPhotocellInterference() {
+      const interference = fantasy.state.photocellInterference;
+      const saturationLoss = fantasy.state.photocellSaturationInterference;
+      const opacityLoss = fantasy.state.photocellOpacityInterference;
+      for (const object of objects) {
+        if (!object.userData.shapeType || !object.userData.collider) continue;
+        const sourceColor = fantasyTintOverridesColorMatching()
+          ? object.material.color
+          : (object.userData.logicalColor || object.material.color);
+        object.material.color.copy(sourceColor);
+        sourceColor.getHSL(fantasyPhotocellHsl);
+        object.material.color.setHSL(
+          fantasyPhotocellHsl.h,
+          fantasyPhotocellHsl.s * (1 - saturationLoss * 0.92),
+          fantasyPhotocellHsl.l
+        );
+        const baseOpacity = object.userData.baseOpacity ?? SHAPE_OPACITY;
+        object.material.opacity = baseOpacity * (1 - opacityLoss);
+        object.userData.photocellInterference = interference;
+      }
+    }
+
+    function fantasyTintOverridesColorMatching() {
+      return Boolean(fantasy.state.potReceived
+        && !fantasy.state.colorFilterAll
+        && fantasy.state.colorFilterIndex !== null);
+    }
+
+    function fantasyDisplayModeMatchesGoal() {
+      return Boolean(fantasyGoalType
+        && fantasy.state.goal
+        && Boolean(fantasy.state.shapeDisplayWireframe) === fantasyGoalWireframe);
+    }
+
+    function updateFantasyShapeDisplayMode() {
+      const displayWireframe = Boolean(fantasy.state.shapeDisplayWireframe);
+      for (const object of objects) {
+        if (!object.userData.shapeType || !object.material) continue;
+        if (object.material.wireframe !== displayWireframe) {
+          object.material.wireframe = displayWireframe;
+          object.material.needsUpdate = true;
+        }
+      }
+    }
+
+    function getFantasyObjectiveCandidates() {
+      fantasyObjectiveMatchCount = 0;
+      if (!fantasyDisplayModeMatchesGoal()) return [];
+      const candidates = [];
+      for (const object of objects) {
+        if (!fantasyObjectMatchesGoal(object)) continue;
+        if (object.userData.collider?.enabled === false || object.userData.fading) continue;
+        candidates.push(object);
+      }
+      fantasyObjectiveMatchCount = candidates.length;
+      return candidates;
+    }
+
+    function findFantasyObjectiveTarget() {
+      const candidates = getFantasyObjectiveCandidates();
+      let nearest = null;
+      let nearestDistance = Infinity;
+      for (const object of candidates) {
+        object.getWorldPosition(temp);
+        const distance = player.position.distanceToSquared(temp);
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearest = object;
+        }
+      }
+      fantasyObjectiveTarget = nearest;
+      return nearest;
+    }
+
+    function chooseFantasyGoal() {
+      const fallbackCandidates = fantasyGoalTypes.flatMap(type => [false, true].flatMap(wireframe =>
+        fantasyPastelColors.map((color, colorIndex) => ({ type, wireframe, color, colorIndex }))
+      ));
+      const loadedCandidateMap = new Map();
+      for (const object of objects) {
+        const type = object.userData.shapeType;
+        if (!fantasyGoalTypes.includes(type)
+          || object.userData.streamVisible === false
+          || object.userData.fading) continue;
+        const color = object.material?.color?.getHex?.();
+        if (!Number.isFinite(color)) continue;
+        const colorIndex = Number.isInteger(object.userData.colorIndex)
+          ? object.userData.colorIndex
+          : fantasyPastelColorIndex(color);
+        if (colorIndex < 0) continue;
+        const wireframe = Boolean(object.userData.logicalWireframe ?? object.material?.wireframe);
+        const key = `${type}|${wireframe ? 1 : 0}|${colorIndex}`;
+        if (!loadedCandidateMap.has(key)) {
+          loadedCandidateMap.set(key, { type, wireframe, colorIndex, color: fantasyPastelColors[colorIndex] });
+        }
+      }
+      const candidatePool = loadedCandidateMap.size
+        ? [...loadedCandidateMap.values()]
+        : fallbackCandidates;
+      // Prevent any individual objective value from repeating consecutively:
+      // shape, color, and solid/wireframe mode must all change each round.
+      const repeatsPreviousValue = candidate =>
+        candidate.type === fantasyGoalPreviousType
+        || candidate.colorIndex === fantasyGoalPreviousColorIndex
+        || candidate.wireframe === fantasyGoalPreviousWireframe;
+      const available = candidatePool.filter(candidate => !repeatsPreviousValue(candidate));
+      const fallbackAvailable = fallbackCandidates.filter(candidate => !repeatsPreviousValue(candidate));
+      const selected = available[Math.floor(Math.random() * available.length)]
+        || fallbackAvailable[Math.floor(Math.random() * fallbackAvailable.length)]
+        || { type: fantasyGoalTypes[0], wireframe: false, colorIndex: 0, color: fantasyPastelColors[0] };
+      const representativeColorIndex = Number.isInteger(selected.colorIndex)
+        ? selected.colorIndex
+        : Math.floor(Math.random() * fantasyPastelColors.length);
+      fantasyGoalType = selected.type;
+      fantasyGoalWireframe = selected.wireframe;
+      fantasyGoalPreviousType = fantasyGoalType;
+      fantasyGoalPreviousWireframe = fantasyGoalWireframe;
+      fantasyGoalPreviousColorIndex = representativeColorIndex;
+      fantasyObjectiveTarget = null;
+      for (const object of objects) {
+        if (object.userData.objectiveGlow) object.userData.objectiveGlow.remaining = 0;
+      }
+      const representativeColor = fantasyPastelColors[representativeColorIndex];
+      const photocellMode = Math.random() < 0.5 ? 'SATURATION' : 'OPACITY';
+      fantasyGoalState = 'SEARCHING';
+      fantasy.setGoal({
+        shape: fantasyGoalType,
+        wireframe: fantasyGoalWireframe,
+        color: representativeColor,
+        colorIndex: representativeColorIndex,
+        photocellMode
+      });
+      document.dispatchEvent(new CustomEvent('fantasy-goal-changed', {
+        detail: {
+          type: fantasyGoalType,
+          label: fantasyGoalLabels[fantasyGoalType],
+          wireframe: fantasyGoalWireframe,
+          color: representativeColor,
+          count: fantasyGoalCount
+        }
+      }));
+    }
+
+    function completeFantasyGoal(shape) {
+      fantasyGoalCount++;
+      fantasyGoalState = 'FOUND';
+      document.dispatchEvent(new CustomEvent('fantasy-goal-found', {
+        detail: { type: fantasyGoalType, wireframe: fantasyGoalWireframe, count: fantasyGoalCount, object: shape }
+      }));
+      chooseFantasyGoal();
+    }
+
+    // FUNCTION: getIslandViewHalfAngle — maps zoom distance to the first/third-person island view angle.
+    function getIslandViewHalfAngle() {
+      const zoomT = THREE.MathUtils.clamp(
+        (cameraDistance - FIRST_PERSON_CAMERA_DISTANCE) / (13 - FIRST_PERSON_CAMERA_DISTANCE),
+        0,
+        1
+      );
+      const easedZoom = zoomT * zoomT * (3 - 2 * zoomT);
+      return THREE.MathUtils.lerp(ISLAND_VIEW_HALF_ANGLE_FIRST_PERSON, ISLAND_VIEW_HALF_ANGLE_THIRD_PERSON, easedZoom);
+    }
+
+    // FUNCTION: preserveCameraOrientationOnGravityExit — stores the camera pose before leaving a gravity field.
+    function preserveCameraOrientationOnGravityExit() {
+      if (freeCameraEnabled) return;
+      cameraExitPosition.copy(camera.position);
+      cameraExitQuaternion.copy(camera.quaternion);
+      cameraExitBlend = 1;
+      camera.getWorldDirection(cameraLookDirection);
+      cameraOrbitForward.set(0, 0, -1);
+      cameraOrbitForward.addScaledVector(UP, -cameraOrbitForward.dot(UP));
+      if (cameraOrbitForward.lengthSq() < .001) cameraOrbitForward.set(1, 0, 0);
+      cameraOrbitForward.normalize();
+      cameraOrbitRight.crossVectors(cameraOrbitForward, UP).normalize();
+      const forwardComponent = cameraLookDirection.dot(cameraOrbitForward);
+      const rightComponent = cameraLookDirection.dot(cameraOrbitRight);
+      const upComponent = THREE.MathUtils.clamp(cameraLookDirection.dot(UP), -1, 1);
+      cameraYaw = Math.atan2(-rightComponent, forwardComponent);
+      cameraPitch = THREE.MathUtils.clamp(Math.asin(-upComponent), -1.55, 1.55);
+    }
+    // CALLBACK: pointer-lock click — captures the mouse for orbit/free-camera input.
+    renderer.domElement.addEventListener('click', () => renderer.domElement.requestPointerLock());
+    // CALLBACK: wheel zoom — changes third-person distance and first-person threshold.
+    renderer.domElement.addEventListener('wheel', event => {
+      event.preventDefault();
+      cameraDistance = THREE.MathUtils.clamp(cameraDistance + event.deltaY * .12, .05, 200);
+    }, { passive: false });
+    // CALLBACK: mouse move — rotates the active orbit or free-camera orientation.
+    document.addEventListener('mousemove', event => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      if (freeCameraEnabled) {
+        freeCameraYaw -= event.movementX * .0025;
+        freeCameraPitch = THREE.MathUtils.clamp(freeCameraPitch + event.movementY * .0025, -1.55, 1.55);
+      } else {
+        cameraYaw -= event.movementX * .0025;
+        // Inverted orbit control: moving the mouse upward lowers the orbit
+        // angle, matching the requested space-camera feel.
+        cameraPitch += event.movementY * .0025;
+        if (player.gravitationalIsland) {
+          cameraPitch = THREE.MathUtils.clamp(cameraPitch, -1.35, 1.35);
+        } else {
+          cameraPitch = ((cameraPitch + Math.PI) % TAU + TAU) % TAU - Math.PI;
+        }
+      }
+    });
+    // CALLBACK: keydown — handles debug toggles, camera mode, movement, flight, and jump input.
+    addEventListener('keydown', event => {
+      if (event.code === 'Backquote') {
+        event.preventDefault();
+        debug.toggle();
+        return;
+      }
+      if (event.code === 'KeyC' && !event.repeat) {
+        event.preventDefault();
+        freeCameraEnabled = !freeCameraEnabled;
+        if (freeCameraEnabled) {
+          camera.getWorldDirection(freeCameraLookDirection);
+          freeCameraPosition.copy(camera.position);
+          freeCameraYaw = Math.atan2(-freeCameraLookDirection.x, -freeCameraLookDirection.z);
+          freeCameraPitch = Math.asin(THREE.MathUtils.clamp(freeCameraLookDirection.y, -1, 1));
+          freeViewConeOrigin.copy(camera.position);
+          freeViewConeQuaternion.copy(camera.quaternion);
+          camera.getWorldDirection(freeViewConeDirection);
+          freeViewConeDirection.y = 0;
+          if (freeViewConeDirection.lengthSq() < .001) freeViewConeDirection.set(0, 0, -1);
+          freeViewConeDirection.normalize();
+          freeViewConeLocked = true;
+        } else {
+          freeViewConeLocked = false;
+        }
+        debug.updateReadout(0);
+        return;
+      }
+      if (event.code === 'KeyL' && debug.enabled && !event.repeat) {
+        event.preventDefault();
+        islandGlowEnabled = !islandGlowEnabled;
+        debug.updateReadout(0);
+        return;
+      }
+      if (event.code === 'KeyG' && debug.enabled && !event.repeat) {
+        event.preventDefault();
+        focusBlurEnabled = !focusBlurEnabled;
+        focusRangePass.enabled = focusBlurEnabled;
+        updateBlurMarkerVisibility();
+        debug.updateReadout(0);
+        return;
+      }
+      if (event.code === 'KeyB' && debug.enabled && !event.repeat) {
+        event.preventDefault();
+        fullbrightEnabled = !fullbrightEnabled;
+        fullbrightLight.intensity = fullbrightEnabled ? 2.2 : 0;
+        debug.updateReadout(0);
+        return;
+      }
+      if (event.code === 'KeyF' && debug.enabled && !event.repeat) {
+        event.preventDefault();
+        fogEnabled = !fogEnabled;
+        scene.fog = fogEnabled ? sceneFog : null;
+        debug.updateReadout(0);
+        return;
+      }
+      if (event.code === 'Space' && !event.repeat && !freeCameraEnabled) jumpQueued = true;
+      if (!['KeyW','KeyA','KeyS','KeyD','ShiftLeft','ShiftRight','Space','ControlLeft','ControlRight'].includes(event.code)) return;
+      event.preventDefault();
+      keys.add(event.code);
+    });
+    // CALLBACK: keyup — releases movement and flight keys.
+    addEventListener('keyup', event => keys.delete(event.code));
+    // CALLBACK: window blur — clears held input when focus leaves the page.
+    addEventListener('blur', () => { keys.clear(); });
+
+    let driftSpawnTimer = 5;
+    // ========================================================================
+    // 6A. CONTACT OBJECTS AND SHAPE SPAWNING
+    // ========================================================================
+    // FUNCTION: spawnDrifter — creates a temporary collectible glow sprite near the player.
+    function spawnDrifter() {
+      const angle = Math.random() * TAU;
+      const distance = OBJECT_SPAWN_MIN_DISTANCE + Math.random() * (OBJECT_SPAWN_MAX_DISTANCE - OBJECT_SPAWN_MIN_DISTANCE);
+      const size = .45 + Math.random() * .9;
+      const color = new THREE.Color().setHSL(.48 + Math.random() * .38, .78, .62);
+      // Drifters are 2D glow sprites, not solid meshes. They still have a
+      // collision radius so the marble can collect them.
+      const drifter = new THREE.Sprite(new THREE.SpriteMaterial({ map: softGlowTexture, color, transparent: true, opacity: .68, depthWrite: false, blending: THREE.AdditiveBlending }));
+      drifter.scale.setScalar(size * 8);
+      drifter.position.set(player.position.x + Math.cos(angle) * distance, player.position.y + 24 + Math.random() * 48, player.position.z + Math.sin(angle) * distance);
+      drifter.userData.spin = 1.1 + Math.random() * 1.7;
+      drifter.userData.bob = Math.random() * TAU;
+      drifter.userData.baseY = drifter.position.y;
+      drifter.userData.radius = size * 1.15;
+      drifter.userData.renderRadius = size * 4.5;
+      drifter.userData.dynamic = true;
+      drifter.userData.fading = false;
+      drifter.userData.fade = 1;
+      drifter.userData.ttl = 18 + Math.random() * 10;
+      scene.add(drifter);
+      objects.push(drifter);
+      addCollider(drifter, 'object', { radius: drifter.userData.radius, dynamic: true });
+    }
+
+    // FUNCTION: buildCollisionTriangles — caches the visible mesh surface in
+    // local coordinates so the marble can collide with the actual model rather
+    // than a generic bounding sphere.
+    function buildCollisionTriangles(geometry) {
+      const positions = geometry.getAttribute('position');
+      const index = geometry.getIndex();
+      const indexCount = index ? index.count : positions.count;
+      const triangles = new Float32Array(Math.floor(indexCount / 3) * 9);
+      for (let i = 0, offset = 0; i + 2 < indexCount; i += 3) {
+        const a = index ? index.getX(i) : i;
+        const b = index ? index.getX(i + 1) : i + 1;
+        const c = index ? index.getX(i + 2) : i + 2;
+        triangles[offset++] = positions.getX(a);
+        triangles[offset++] = positions.getY(a);
+        triangles[offset++] = positions.getZ(a);
+        triangles[offset++] = positions.getX(b);
+        triangles[offset++] = positions.getY(b);
+        triangles[offset++] = positions.getZ(b);
+        triangles[offset++] = positions.getX(c);
+        triangles[offset++] = positions.getY(c);
+        triangles[offset++] = positions.getZ(c);
+      }
+      return triangles;
+    }
+
+    // FUNCTION: closestPointOnTriangle — closest point from a local marble
+    // center to one triangle of a convex shape mesh.
+    function closestPointOnTriangle(point, a, b, c, target) {
+      shapeTriangleAB.copy(b).sub(a);
+      shapeTriangleAC.copy(c).sub(a);
+      shapeTriangleAP.copy(point).sub(a);
+      const d1 = shapeTriangleAB.dot(shapeTriangleAP);
+      const d2 = shapeTriangleAC.dot(shapeTriangleAP);
+      if (d1 <= 0 && d2 <= 0) return target.copy(a);
+
+      shapeTriangleBP.copy(point).sub(b);
+      const d3 = shapeTriangleAB.dot(shapeTriangleBP);
+      const d4 = shapeTriangleAC.dot(shapeTriangleBP);
+      if (d3 >= 0 && d4 <= d3) return target.copy(b);
+
+      const vc = d1 * d4 - d3 * d2;
+      if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+        const v = d1 / (d1 - d3);
+        return target.copy(a).addScaledVector(shapeTriangleAB, v);
+      }
+
+      shapeTriangleCP.copy(point).sub(c);
+      const d5 = shapeTriangleAB.dot(shapeTriangleCP);
+      const d6 = shapeTriangleAC.dot(shapeTriangleCP);
+      if (d6 >= 0 && d5 <= d6) return target.copy(c);
+
+      const vb = d5 * d2 - d1 * d6;
+      if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+        const w = d2 / (d2 - d6);
+        return target.copy(a).addScaledVector(shapeTriangleAC, w);
+      }
+
+      const va = d3 * d6 - d5 * d4;
+      if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+        const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return target.copy(b).addScaledVector(shapeTriangleC.copy(c).sub(b), w);
+      }
+
+      const denominator = 1 / (va + vb + vc);
+      const v = vb * denominator;
+      const w = vc * denominator;
+      return target.copy(a).addScaledVector(shapeTriangleAB, v).addScaledVector(shapeTriangleAC, w);
+    }
+
+    // FUNCTION: spawnRandomShape — creates a varied shape, material, transform, and matching collider.
+    function spawnRandomShape(position = null, randomSource = Math.random, chunkKey = null) {
+      const random = randomSource;
+      const distance = OBJECT_SPAWN_MIN_DISTANCE + random() * (OBJECT_SPAWN_MAX_DISTANCE - OBJECT_SPAWN_MIN_DISTANCE);
+      const size = THREE.MathUtils.lerp(SHAPE_MIN_SIZE, SHAPE_MAX_SIZE, random());
+      const colorIndex = Math.floor(random() * fantasyPastelColors.length);
+      const color = new THREE.Color(fantasyPastelColors[colorIndex]);
+      const wireframe = random() < .38;
+      // The first eight entries are the current objective vocabulary. The
+      // final four are legacy forms that remain in the world but cannot be
+      // selected as objectives.
+      const choice = Math.floor(random() * 12);
+      let geometry;
+      let collision;
+      if (choice === 0) {
+        const halfExtents = [size, size, size];
+        geometry = new THREE.BoxGeometry(halfExtents[0] * 2, halfExtents[1] * 2, halfExtents[2] * 2);
+        collision = { shape: 'cube', halfExtents };
+      } else if (choice === 1) {
+        const radius = size * (.8 + random() * .35);
+        geometry = new THREE.SphereGeometry(radius, 18, 12);
+        collision = { shape: 'sphere', radius };
+      } else if (choice === 2) {
+        const radius = size * (.7 + random() * .25), halfHeight = size * (.8 + random() * .5);
+        geometry = new THREE.CylinderGeometry(radius, radius * (.72 + random() * .2), halfHeight * 2, 14);
+        collision = { shape: 'cylinder', radius, halfHeight };
+      } else if (choice === 3) {
+        // A four-sided cone is the square-pyramid objective form.
+        geometry = new THREE.ConeGeometry(size, size * 2, 4);
+        collision = { shape: 'pyramid', radius: size };
+      } else if (choice === 4) {
+        const radius = size * (.8 + random() * .25);
+        geometry = new THREE.ConeGeometry(radius, size * 2, 16);
+        collision = { shape: 'cone', radius: Math.max(radius, size) };
+      } else if (choice === 5) {
+        const halfExtents = [size * 1.55, size * .38, size * .9];
+        geometry = new THREE.BoxGeometry(halfExtents[0] * 2, halfExtents[1] * 2, halfExtents[2] * 2);
+        collision = { shape: 'flat-rectangular-prism', halfExtents };
+      } else if (choice === 6) {
+        const radius = size * .9;
+        const halfHeight = size * .95;
+        geometry = new THREE.CylinderGeometry(radius, radius, halfHeight * 2, 3);
+        collision = { shape: 'triangular-prism', radius: Math.max(radius, halfHeight) };
+      } else if (choice === 7) {
+        geometry = new THREE.OctahedronGeometry(size, 0);
+        collision = { shape: 'octahedron', radius: size };
+      } else if (choice === 8) {
+        const halfExtents = [size * (0.7 + random() * .7), size * (0.6 + random() * .8), size * (0.7 + random() * .7)];
+        geometry = new THREE.BoxGeometry(halfExtents[0] * 2, halfExtents[1] * 2, halfExtents[2] * 2);
+        collision = { shape: 'box', halfExtents };
+      } else if (choice === 9) {
+        geometry = new THREE.TetrahedronGeometry(size, 0);
+        collision = { shape: 'tetrahedron', radius: size };
+      } else if (choice === 10) {
+        geometry = new THREE.IcosahedronGeometry(size, 1);
+        collision = { shape: 'icosahedron', radius: size };
+      } else {
+        geometry = new THREE.DodecahedronGeometry(size, 0);
+        collision = { shape: 'dodecahedron', radius: size };
+      }
+      geometry.computeBoundingSphere();
+      const collisionTriangles = buildCollisionTriangles(geometry);
+      const material = new THREE.MeshBasicMaterial({ color, wireframe, transparent: true, opacity: SHAPE_OPACITY, depthWrite: false });
+      const shape = new THREE.Mesh(geometry, material);
+      if (position) shape.position.copy(position);
+      else {
+        const angle = random() * TAU;
+        shape.position.set(player.position.x + Math.cos(angle) * distance, player.position.y + (random() - .5) * 90, player.position.z + Math.sin(angle) * distance);
+      }
+      shape.rotation.set(random() * TAU, random() * TAU, random() * TAU);
+      shape.frustumCulled = true;
+      shape.renderOrder = 2;
+      shape.userData.spin = .2 + random() * 1.2;
+      shape.userData.bob = random() * TAU;
+      shape.userData.baseY = shape.position.y;
+      shape.userData.dynamic = true;
+      shape.userData.shapeChunkKey = chunkKey;
+      shape.userData.shapeType = collision.shape;
+      shape.userData.colorIndex = colorIndex;
+      shape.userData.logicalWireframe = wireframe;
+      // Keep the gameplay/Pico color identity separate from the rendered tint
+      // controlled by the potentiometer.
+      shape.userData.logicalColor = color.clone();
+      shape.userData.baseOpacity = SHAPE_OPACITY;
+      shape.userData.streamVisible = true;
+      shape.userData.colorFiltered = false;
+      shape.userData.renderRadius = geometry.boundingSphere.radius;
+      shape.userData.velocity = new THREE.Vector3();
+      shape.userData.rebounded = false;
+      shape.userData.ttl = chunkKey ? Infinity : 28 + random() * 22;
+      const objectiveGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: softGlowTexture,
+        color: color.clone(),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        depthTest: false,
+        fog: false,
+        blending: THREE.AdditiveBlending
+      }));
+      objectiveGlow.scale.setScalar(Math.max(10, geometry.boundingSphere.radius * 4.5));
+      objectiveGlow.renderOrder = 21;
+      objectiveGlow.frustumCulled = false;
+      scene.add(objectiveGlow);
+      shape.userData.objectiveGlow = { sprite: objectiveGlow, remaining: 0 };
+      const gravityGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: softGlowTexture,
+        color: color.clone(),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        depthTest: false,
+        fog: false,
+        blending: THREE.AdditiveBlending
+      }));
+      const gravityGlowBaseScale = Math.max(16, geometry.boundingSphere.radius * 6.5);
+      gravityGlow.scale.setScalar(gravityGlowBaseScale);
+      gravityGlow.renderOrder = 20;
+      gravityGlow.frustumCulled = false;
+      gravityGlow.visible = false;
+      scene.add(gravityGlow);
+      shape.userData.gravityGlow = { sprite: gravityGlow, baseScale: gravityGlowBaseScale, fade: 0 };
+      scene.add(shape);
+      objects.push(shape);
+      addCollider(shape, 'shape', {
+        ...collision,
+        triangles: collisionTriangles,
+        boundingRadius: geometry.boundingSphere.radius,
+        wireframe,
+        dynamic: true
+      });
+      return shape;
+    }
+
+    // FUNCTION: removeDynamicObject — removes and disposes a fading shape or drifter.
+    function removeDynamicObject(object) {
+      const colliderIndex = colliders.indexOf(object);
+      if (colliderIndex >= 0) colliders.splice(colliderIndex, 1);
+      const objectIndex = objects.indexOf(object);
+      if (objectIndex >= 0) objects.splice(objectIndex, 1);
+      const shapeChunkKey = object.userData.shapeChunkKey;
+      if (shapeChunkKey) {
+        const shapes = shapeChunks.get(shapeChunkKey);
+        const shapeIndex = shapes ? shapes.indexOf(object) : -1;
+        if (shapeIndex >= 0) shapes.splice(shapeIndex, 1);
+      }
+      const gravityGlow = object.userData.gravityGlow?.sprite;
+      if (gravityGlow) {
+        scene.remove(gravityGlow);
+        gravityGlow.material.dispose();
+      }
+      const objectiveGlow = object.userData.objectiveGlow?.sprite;
+      if (objectiveGlow) {
+        scene.remove(objectiveGlow);
+        objectiveGlow.material.dispose();
+      }
+      scene.remove(object);
+      object.geometry.dispose();
+      object.material.dispose();
+    }
+
+    // FUNCTION: respawn — returns the player to the upper world after crossing the vertical boundary.
+    function respawn() {
+      const cx = Math.floor(player.position.x / CHUNK_SIZE), cz = Math.floor(player.position.z / CHUNK_SIZE);
+      triggerTeleportGrain();
+      player.position.y = WORLD_TOP;
+      player.velocity.set(0, -3, 0);
+      player.driveTime = 0;
+      player.position.x += (hash(cx, cz, 9) - .5) * 10;
+      player.position.z += (hash(cx, cz, 10) - .5) * 10;
+    }
+
+    // ========================================================================
+    // 7. GRAVITY, MOVEMENT, COLLISION, AND CAMERA SYSTEMS
+    // ========================================================================
+    // FUNCTION: updateGravityField — selects the nearest active island gravity influence.
+    function updateGravityField() {
+      let nearest = null;
+      let nearestDistance = Infinity;
+      for (const collider of colliders) {
+        const info = collider.userData.collider;
+        if (info.type !== 'island' || info.enabled === false) continue;
+        collider.updateMatrixWorld(true);
+        collider.getWorldPosition(temp);
+        collisionMatrix.copy(collider.matrixWorld).invert();
+        collisionLocal.copy(player.position).applyMatrix4(collisionMatrix);
+        if (info.islandType === 'sphere') {
+          gravityLocalDelta.set(collisionLocal.x, collisionLocal.y - (info.sphereCenterY || 0), collisionLocal.z);
+          const sphereDistance = gravityLocalDelta.length();
+          const sphereSurfaceDistance = sphereDistance - info.sphereRadius;
+          if (sphereDistance < info.sphereRadius - player.radius * 2 || sphereDistance > info.gravityRadius) continue;
+          if (sphereSurfaceDistance < nearestDistance) {
+            const fieldUp = gravityLocalDelta.lengthSq() > .0001
+              ? gravityLocalDelta.normalize().transformDirection(collider.matrixWorld).normalize()
+              : UP;
+            nearest = { collider, info, up: fieldUp.clone() };
+            nearestDistance = sphereSurfaceDistance;
+          }
+          continue;
+        }
+        const localX = collisionLocal.x;
+        const localZ = collisionLocal.z;
+        const heightAbovePlatform = collisionLocal.y - info.topY;
+        const horizontalDistance = Math.hypot(localX, localZ);
+        const verticalDistance = Math.max(0, heightAbovePlatform);
+        const hemisphereDistance = Math.hypot(horizontalDistance, verticalDistance);
+        if (heightAbovePlatform < -player.radius * 2 || hemisphereDistance > info.gravityRadius) continue;
+        if (horizontalDistance < nearestDistance) {
+          const fieldUp = collisionNormal.set(0, 1, 0).transformDirection(collider.matrixWorld).normalize();
+          nearest = { collider, info, up: fieldUp.clone() };
+          nearestDistance = horizontalDistance;
+        }
+      }
+
+      if (!nearest) {
+        player.gravity.set(0, 0, 0);
+        player.gravityUpTarget.copy(UP);
+        player.gravitationalIsland = null;
+        player.grounded = false;
+        return;
+      }
+
+      player.gravityUpTarget.copy(nearest.up);
+      player.gravitationalIsland = nearest.collider;
+    }
+
+    // FUNCTION: updateGravityOrientation — eases the player's local up axis toward field gravity.
+    function updateGravityOrientation(dt) {
+      const angle = player.gravityUp.angleTo(player.gravityUpTarget);
+      if (angle > .0001) {
+        gravityRotation.setFromUnitVectors(player.gravityUp, player.gravityUpTarget);
+        const fraction = Math.min(1, GRAVITY_ORIENTATION_RESPONSE * dt / angle);
+        gravityStep.identity().slerp(gravityRotation, fraction);
+        player.gravityUp.applyQuaternion(gravityStep).normalize();
+      } else {
+        player.gravityUp.copy(player.gravityUpTarget);
+      }
+      if (player.gravitationalIsland) {
+        player.gravity.copy(player.gravityUp).multiplyScalar(-ISLAND_GRAVITY_ACCELERATION);
+      } else {
+        player.gravity.set(0, 0, 0);
+      }
+    }
+
+    let boundaryEffectStrength = 0;
+    let boundaryVisualStrength = 0;
+    let teleportGrainStrength = 0;
+    let teleportDesaturationStrength = 0;
+    // FUNCTION: triggerTeleportGrain — fills the boundary grain overlay during a world reset.
+    function triggerTeleportGrain() {
+      teleportGrainStrength = 1;
+      boundaryGrain.style.transition = 'none';
+      boundaryGrain.style.opacity = '1';
+      requestAnimationFrame(() => { boundaryGrain.style.transition = 'opacity .25s ease'; });
+    }
+
+    // FUNCTION: updateBoundaryEffects — fades boundary desaturation and grain after world-boundary proximity.
+    function updateBoundaryEffects(dt) {
+      const boundaryDistance = Math.abs(player.position.y);
+      const proximity = THREE.MathUtils.clamp(
+        (boundaryDistance - (WORLD_REBASE_LIMIT - WORLD_BOUNDARY_ZONE)) / WORLD_BOUNDARY_ZONE,
+        0,
+        1
+      );
+      boundaryEffectStrength = Math.max(proximity, boundaryEffectStrength - dt * 5.5);
+      boundaryVisualStrength += (boundaryEffectStrength - boundaryVisualStrength) * (1 - Math.exp(-dt * 5.5));
+      teleportGrainStrength = Math.max(0, teleportGrainStrength - dt * 5.5);
+      teleportDesaturationStrength += (teleportGrainStrength - teleportDesaturationStrength) * (1 - Math.exp(-dt * 5.5));
+      focusRangePass.uniforms.boundaryDesaturate.value = Math.max(boundaryVisualStrength * .82, teleportDesaturationStrength * .45);
+      boundaryGrain.style.opacity = Math.max(boundaryVisualStrength * .32, teleportGrainStrength).toFixed(3);
+    }
+
+    // FUNCTION: rebaseVerticalWorld — shifts the vertical world when the player reaches reset limits.
+    function rebaseVerticalWorld() {
+      const rebaseLimit = WORLD_REBASE_LIMIT;
+      let shift = 0;
+      const proximity = THREE.MathUtils.clamp(
+        (Math.abs(player.position.y) - (rebaseLimit - WORLD_BOUNDARY_ZONE)) / WORLD_BOUNDARY_ZONE,
+        0,
+        1
+      );
+      boundaryEffectStrength = Math.max(boundaryEffectStrength, proximity);
+      if (player.position.y > rebaseLimit || player.position.y < -rebaseLimit) shift = player.position.y;
+      if (Math.abs(shift) < .001) return;
+      triggerTeleportGrain();
+
+      player.position.y -= shift;
+      spawnPosition.y -= shift;
+      camera.position.y -= shift;
+      cameraTarget.y -= shift;
+      cameraDesired.y -= shift;
+      cameraSafe.y -= shift;
+      freeCameraPosition.y -= shift;
+      // Afterimages store world coordinates inside a zero-offset group. Move
+      // the children with the world so new afterimages remain aligned after
+      // the vertical rebase instead of inheriting a stale group offset.
+      for (const sphere of afterimagePool) sphere.position.y -= shift;
+      for (const marbleState of autonomousMarbles) {
+        marbleState.position.y -= shift;
+        marbleState.invisibleMarble.position.y -= shift;
+        for (const point of marbleState.trailPoints) point.y -= shift;
+      }
+
+      for (const child of scene.children) {
+        if (child === marble || debug.isDebugObject(child) || child === afterimageGroup || child === autonomousField) continue;
+        child.position.y -= shift;
+      }
+      for (const object of objects) {
+        if (object.parent === scene && Number.isFinite(object.userData.baseY)) object.userData.baseY -= shift;
+      }
+    }
+
+    // FUNCTION: updateCameraOrbitBasis — derives camera-relative forward, right, and up vectors.
+    function updateCameraOrbitBasis() {
+      const up = player.gravitationalIsland ? player.gravityUp : UP;
+      cameraOrbitForward.set(0, 0, -1);
+      cameraOrbitForward.addScaledVector(up, -cameraOrbitForward.dot(up));
+      if (cameraOrbitForward.lengthSq() < .001) cameraOrbitForward.set(1, 0, 0).addScaledVector(up, -up.x);
+      cameraOrbitForward.normalize();
+      cameraOrbitRight.crossVectors(cameraOrbitForward, up).normalize();
+    }
+
+    // FUNCTION: pointInPolygon — performs a 2D point-in-polygon test for island footprints.
+    function pointInPolygon(x, z, polygon) {
+      let inside = false;
+      for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const [xi, zi] = polygon[i], [xj, zj] = polygon[j];
+        const crosses = (zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi;
+        if (crosses) inside = !inside;
+      }
+      return inside;
+    }
+
+    // FUNCTION: pointInConicalCollider — interpolates a cone footprint between bottom and top polygons.
+    function pointInConicalCollider(x, z, bottomPolygon, topPolygon, heightT) {
+      const polygon = bottomPolygon.map((point, index) => [
+        THREE.MathUtils.lerp(point[0], topPolygon[index][0], heightT),
+        THREE.MathUtils.lerp(point[1], topPolygon[index][1], heightT)
+      ]);
+      return pointInPolygon(x, z, polygon);
+    }
+
+    // FUNCTION: polygonRadiusAtDirection — finds a footprint's radial edge distance for side collision.
+    function polygonRadiusAtDirection(dx, dz, polygon) {
+      let radius = 0;
+      for (let i = 0; i < polygon.length; i++) {
+        const j = (i + 1) % polygon.length;
+        const [ax, az] = polygon[i];
+        const [bx, bz] = polygon[j];
+        const edgeX = bx - ax, edgeZ = bz - az;
+        const denominator = dx * edgeZ - dz * edgeX;
+        if (Math.abs(denominator) < .000001) continue;
+        const rayDistance = (ax * edgeZ - az * edgeX) / denominator;
+        const edgeT = (ax * dz - az * dx) / denominator;
+        if (rayDistance >= 0 && edgeT >= 0 && edgeT <= 1) radius = Math.max(radius, rayDistance);
+      }
+      return radius;
+    }
+
+    // Returns distance from a local point inside the cone to its sloped side
+    // and stores the outward local surface normal in collisionClosest.
+    // FUNCTION: coneSurfaceDistance — returns cone-side penetration and stores its local outward normal.
+    function coneSurfaceDistance(localX, localY, localZ, info) {
+      const radial = Math.hypot(localX, localZ);
+      const directionX = radial > .0001 ? localX / radial : 1;
+      const directionZ = radial > .0001 ? localZ / radial : 0;
+      const topRadius = polygonRadiusAtDirection(directionX, directionZ, info.topPolygon);
+      const height = Math.max(.001, info.topY - info.bottomY);
+      const heightT = THREE.MathUtils.clamp((localY - info.bottomY) / height, 0, 1);
+      const signedDistance = radial - topRadius * heightT;
+      const gradientLength = Math.hypot(1, topRadius / height);
+      collisionClosest.set(directionX, -topRadius / height, directionZ).multiplyScalar(1 / gradientLength);
+      return -signedDistance / gradientLength;
+    }
+
+    // FUNCTION: resolveShapeCollision — resolves shape contact and returns whether the player hit it.
+    function resolveShapeCollision(collider, info, world) {
+      collider.updateMatrixWorld(true);
+      collisionMatrix.copy(collider.matrixWorld).invert();
+      collisionLocal.copy(player.position).applyMatrix4(collisionMatrix);
+
+      // All generated shapes cache their actual indexed surface triangles.
+      // Resolve the marble against those triangles, including the inside case,
+      // instead of treating cones, prisms, and polyhedra as spheres.
+      if (info.triangles?.length) {
+        const broadRadius = (info.boundingRadius ?? info.radius ?? 0) + player.radius;
+        if (collisionLocal.lengthSq() > broadRadius * broadRadius) return false;
+
+        let inside = true;
+        let closestDistanceSq = Infinity;
+        let nearestInsideDistance = Infinity;
+        let triangleCount = 0;
+        for (let i = 0; i < info.triangles.length; i += 9) {
+          shapeTriangleA.fromArray(info.triangles, i);
+          shapeTriangleB.fromArray(info.triangles, i + 3);
+          shapeTriangleC.fromArray(info.triangles, i + 6);
+          shapeTriangleAB.subVectors(shapeTriangleB, shapeTriangleA);
+          shapeTriangleAC.subVectors(shapeTriangleC, shapeTriangleA);
+          shapeTriangleFaceNormal.crossVectors(shapeTriangleAB, shapeTriangleAC);
+          const faceLengthSq = shapeTriangleFaceNormal.lengthSq();
+          if (faceLengthSq < .000001) continue;
+          triangleCount++;
+          shapeTriangleFaceNormal.multiplyScalar(1 / Math.sqrt(faceLengthSq));
+          // Primitive geometries are centered at their local origin. Orient
+          // the face normal away from that origin so inside tests are stable.
+          if (shapeTriangleFaceNormal.dot(shapeTriangleA) < 0) shapeTriangleFaceNormal.negate();
+          const faceDistance = shapeTriangleFaceNormal.dot(shapeTriangleAP.subVectors(collisionLocal, shapeTriangleA));
+          if (faceDistance > .0001) inside = false;
+          if (-faceDistance < nearestInsideDistance) {
+            nearestInsideDistance = -faceDistance;
+            shapeTriangleInsideNormal.copy(shapeTriangleFaceNormal);
+          }
+          closestPointOnTriangle(collisionLocal, shapeTriangleA, shapeTriangleB, shapeTriangleC, shapeTriangleClosest);
+          const distanceSq = collisionLocal.distanceToSquared(shapeTriangleClosest);
+          if (distanceSq < closestDistanceSq) {
+            closestDistanceSq = distanceSq;
+            shapeTriangleBestNormal.copy(shapeTriangleFaceNormal);
+            collisionClosest.copy(shapeTriangleClosest);
+          }
+        }
+        if (triangleCount === 0) return false;
+
+        let overlap;
+        if (inside) {
+          overlap = player.radius + Math.max(0, nearestInsideDistance);
+          collisionNormal.copy(shapeTriangleInsideNormal).transformDirection(collider.matrixWorld).normalize();
+        } else {
+          const distance = Math.sqrt(closestDistanceSq);
+          if (distance >= player.radius) return false;
+          collisionDelta.copy(collisionLocal).sub(collisionClosest);
+          const localNormal = distance > .001 ? collisionDelta.normalize() : shapeTriangleBestNormal;
+          collisionNormal.copy(localNormal).transformDirection(collider.matrixWorld).normalize();
+          overlap = player.radius - distance;
+        }
+        player.position.addScaledVector(collisionNormal, overlap);
+        const impact = player.velocity.dot(collisionNormal);
+        if (impact < 0) player.velocity.addScaledVector(collisionNormal, -impact * 1.35);
+        player.velocity.multiplyScalar(.99);
+        return true;
+      }
+
+      // Fallback for any future shape that has not been given a mesh cache.
+      const radius = info.radius + player.radius;
+      collisionDelta.set(player.position.x - world.x, player.position.y - world.y, player.position.z - world.z);
+      const distance = collisionDelta.length();
+      if (distance >= radius) return false;
+      collisionNormal.copy(distance > .001 ? collisionDelta.normalize() : UP);
+      const overlap = radius - distance;
+      player.position.addScaledVector(collisionNormal, overlap);
+      const impact = player.velocity.dot(collisionNormal);
+      if (impact < 0) player.velocity.addScaledVector(collisionNormal, -impact * 1.35);
+      player.velocity.multiplyScalar(.99);
+      return true;
+    }
+
+    // FUNCTION: collide — resolves player contact with islands, shapes, and interactive objects.
+    function collide(dt) {
+      const wasGrounded = player.grounded;
+      let landed = false;
+      let completedGoalShape = null;
+      let failedGoalCollision = null;
+      for (const collider of colliders) {
+        const info = collider.userData.collider;
+        if (info.enabled === false) continue;
+        const world = collider.getWorldPosition(temp);
+        if (info.type === 'island') {
+          collider.updateMatrixWorld(true);
+          collisionMatrix.copy(collider.matrixWorld).invert();
+          collisionLocal.copy(player.position).applyMatrix4(collisionMatrix);
+          if (info.islandType === 'sphere') {
+            gravityLocalDelta.set(collisionLocal.x, collisionLocal.y - (info.sphereCenterY || 0), collisionLocal.z);
+            const distance = gravityLocalDelta.length();
+            const contactRadius = info.sphereRadius + player.radius;
+            if (distance < contactRadius) {
+              const localNormal = distance > .0001 ? gravityLocalDelta.multiplyScalar(1 / distance) : UP;
+              collisionLocal.set(info.sphereCenterY || 0, 0, 0).addScaledVector(localNormal, contactRadius);
+              player.position.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+              collisionNormal.copy(localNormal).transformDirection(collider.matrixWorld).normalize();
+              const impact = player.velocity.dot(collisionNormal);
+              if (impact < 0) player.velocity.addScaledVector(collisionNormal, -impact * 1.35);
+              if (distance <= contactRadius + .35) landed = true;
+            }
+            continue;
+          }
+          if (info.islandType === 'square') {
+            const halfExtent = info.halfExtent;
+            collisionClosest.set(
+              THREE.MathUtils.clamp(collisionLocal.x, -halfExtent, halfExtent),
+              THREE.MathUtils.clamp(collisionLocal.y, info.bottomY, info.topY),
+              THREE.MathUtils.clamp(collisionLocal.z, -halfExtent, halfExtent)
+            );
+            collisionDelta.copy(collisionLocal).sub(collisionClosest);
+            const distance = collisionDelta.length();
+            if (distance < player.radius) {
+              const localNormal = distance > .0001 ? collisionDelta.multiplyScalar(1 / distance) : UP;
+              collisionLocal.copy(collisionClosest).addScaledVector(localNormal, player.radius);
+              player.position.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+              collisionNormal.copy(localNormal).transformDirection(collider.matrixWorld).normalize();
+              const impact = player.velocity.dot(collisionNormal);
+              if (impact < 0) player.velocity.addScaledVector(collisionNormal, -impact * 1.35);
+              if (localNormal.y > .5) landed = true;
+            }
+            continue;
+          }
+          const islandUp = collisionNormal.set(0, 1, 0).transformDirection(collider.matrixWorld).normalize();
+          const normalSpeed = player.velocity.dot(islandUp);
+          // Only resolve a landing while moving toward the platform normal.
+          const localX = collisionLocal.x, localZ = collisionLocal.z;
+          if (normalSpeed <= 0 && pointInPolygon(localX, localZ, info.topPolygon) && collisionLocal.y - player.radius <= info.topY + .25 && collisionLocal.y > info.topY - 2) {
+            collisionLocal.y = info.topY + player.radius;
+            player.position.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+            if (normalSpeed < 0) player.velocity.addScaledVector(islandUp, -normalSpeed);
+            landed = true;
+          } else if (collisionLocal.y + player.radius > info.bottomY && collisionLocal.y - player.radius < info.topY) {
+            const heightT = THREE.MathUtils.clamp((collisionLocal.y - info.bottomY) / (info.topY - info.bottomY), 0, 1);
+            if (pointInConicalCollider(localX, localZ, info.bottomPolygon, info.topPolygon, heightT)) {
+              if (normalSpeed > 0 && collisionLocal.y + player.radius >= info.topY && pointInPolygon(localX, localZ, info.topPolygon)) {
+                // The platform underside is a normal flat surface.
+                collisionLocal.y = info.topY - player.radius;
+                player.position.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+                player.velocity.addScaledVector(islandUp, -normalSpeed);
+              } else {
+                const sideDistance = coneSurfaceDistance(localX, collisionLocal.y, localZ, info);
+                if (sideDistance < player.radius) {
+                  const overlap = player.radius - sideDistance;
+                  collisionLocal.addScaledVector(collisionClosest, overlap);
+                  player.position.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+                  collisionNormal.copy(collisionClosest).transformDirection(collider.matrixWorld).normalize();
+                  const impact = player.velocity.dot(collisionNormal);
+                  if (impact < 0) player.velocity.addScaledVector(collisionNormal, -impact * 1.35);
+                }
+              }
+            }
+          }
+        } else if (info.type === 'shape') {
+          collisionVelocity.copy(player.velocity);
+          const hit = resolveShapeCollision(collider, info, world);
+          if (hit) {
+            const attemptedColor = collider.userData.logicalColor?.getHex?.()
+              ?? collider.material?.color?.getHex?.()
+              ?? -1;
+            const objectiveColor = fantasy.state.goal?.color ?? -2;
+            const objectiveType = fantasyGoalType;
+            const objectiveWireframe = fantasyGoalWireframe;
+            if (fantasyDisplayModeMatchesGoal()) {
+              // Match against the logical shape/color identity, not its current
+              // potentiometer tint. Any matching instance can complete the goal.
+              const correctFantasyGoal = fantasyObjectMatchesGoal(collider);
+              if (correctFantasyGoal) {
+                // Defer selecting the next objective until every collider in this
+                // frame has finished resolving against the old objective.
+                if (!completedGoalShape) completedGoalShape = collider;
+              } else if (!failedGoalCollision) {
+                // Hold a possible failure until the frame ends. If another
+                // matching instance is also contacted this frame, success wins.
+                failedGoalCollision = {
+                  attemptedShape: info.shape,
+                  attemptedWireframe: Boolean(info.wireframe),
+                  attemptedColor,
+                  objectiveShape: objectiveType,
+                  objectiveWireframe,
+                  objectiveColor,
+                  object: collider
+                };
+              }
+            }
+            info.enabled = false;
+            collider.userData.fading = true;
+            collider.userData.fade = 1;
+            collider.userData.fadeDelay = SHAPE_FADE_DELAY;
+            const incomingSpeed = Math.max(0, -collisionVelocity.dot(collisionNormal));
+            const transferredSpeed = Math.min(220, Math.max(14, incomingSpeed * 1.12, collisionVelocity.length() * .42));
+            collider.userData.velocity.copy(collisionNormal).multiplyScalar(-transferredSpeed);
+            collider.userData.rebounded = true;
+          }
+        } else if (info.type === 'object') {
+          const radius = info.radius + player.radius;
+          const dx = player.position.x - world.x, dy = player.position.y - world.y, dz = player.position.z - world.z;
+          const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (distance < radius && distance > .001) {
+            if (info.dynamic) {
+              if (!collider.userData.fading) deactivateBlurFromSolidObject();
+              collider.userData.fading = true;
+              collider.userData.fade = 1;
+              player.velocity.multiplyScalar(.985);
+              continue;
+            }
+            const normal = temp2.set(dx, dy, dz).normalize();
+            const overlap = radius - distance;
+            player.position.addScaledVector(normal, overlap);
+            const impact = player.velocity.dot(normal);
+            if (impact < 0) player.velocity.addScaledVector(normal, -impact * 1.45);
+            player.velocity.multiplyScalar(.99);
+          }
+        }
+      }
+      player.grounded = landed;
+      if (landed && !wasGrounded) triggerObjectiveShapeGlow();
+      if (completedGoalShape) completeFantasyGoal(completedGoalShape);
+      else if (failedGoalCollision) {
+        fantasyGoalState = 'FAILED';
+        addFantasyStatic(0.05);
+        activateBlurFromWrongGoal();
+        document.dispatchEvent(new CustomEvent('fantasy-goal-failed', {
+          detail: failedGoalCollision
+        }));
+      }
+    }
+
+    const clock = new THREE.Clock();
+    let elapsed = 0;
+    // FUNCTION: update — advances one complete simulation tick before rendering.
+    function update(dt) {
+      elapsed += dt;
+      updateFantasySignalState(dt);
+      updateGravityField();
+      updateGravityOrientation(dt);
+      const gravityActive = Boolean(player.gravitationalIsland);
+      if (cameraGravityActive && !gravityActive) preserveCameraOrientationOnGravityExit();
+      cameraGravityActive = gravityActive;
+      // Keep the fog-independent atmosphere centered on the player so the
+      // distant light field never runs out as the world streams onward.
+      const atmosphereCenter = freeCameraEnabled ? freeCameraPosition : player.position;
+      nebulaField.position.copy(atmosphereCenter);
+      particleField.material.uniforms.uTime.value = elapsed;
+      particleField.material.uniforms.uBlurEnabled.value = focusBlurEnabled ? 1 : 0;
+      updateBlurMarkerVisibility();
+      ribbonField.position.copy(atmosphereCenter);
+      ribbonField.userData.ribbonTime += dt;
+      ribbonField.rotation.y = ribbonField.userData.ribbonTime * .018;
+      for (const ribbon of ribbonField.children) {
+        ribbon.rotation.z = Math.sin(ribbonField.userData.ribbonTime * ribbon.userData.speed * 28 + ribbon.userData.phase) * .08;
+        ribbon.position.y = Math.sin(ribbonField.userData.ribbonTime * ribbon.userData.speed * 18 + ribbon.userData.phase) * 12;
+      }
+      const playerInputEnabled = !freeCameraEnabled && !fantasySignalLost;
+      const forwardInput = playerInputEnabled ? (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0) : 0;
+      const sidewaysInput = playerInputEnabled ? (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0) : 0;
+      const flightMode = playerInputEnabled && !player.gravitationalIsland && (keys.has('ShiftLeft') || keys.has('ShiftRight'));
+      const verticalInput = flightMode
+        ? (keys.has('Space') ? 1 : 0) - (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0)
+        : 0;
+      updateCameraOrbitBasis();
+      // Match the camera's horizontal facing: W/S move along view-forward,
+      // while A/D use the camera's perpendicular right vector. Flight also
+      // uses the camera pitch so W/S can travel through the full 3D view.
+      cameraInputForward.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+      cameraInputRight.set(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
+      const input = temp.copy(cameraInputForward).multiplyScalar(forwardInput).addScaledVector(cameraInputRight, sidewaysInput);
+      if (flightMode) input.addScaledVector(UP, verticalInput);
+      const hasInput = input.lengthSq() > 0;
+      if (flightMode) {
+        jumpQueued = false;
+        if (hasInput) input.normalize();
+        player.velocity.addScaledVector(input, FLIGHT_ACCELERATION * dt);
+        if (player.velocity.length() > FLIGHT_MAX_SPEED) player.velocity.setLength(FLIGHT_MAX_SPEED);
+        player.velocity.multiplyScalar(Math.exp(-FLIGHT_DRAG * dt));
+        player.grounded = false;
+      } else {
+        const movementUp = player.gravitationalIsland ? player.gravityUp : UP;
+        if (jumpQueued) {
+          if (player.grounded) {
+            player.velocity.addScaledVector(movementUp, JUMP_SPEED);
+            player.grounded = false;
+          }
+          jumpQueued = false;
+        }
+        input.addScaledVector(movementUp, -input.dot(movementUp));
+        if (hasInput) input.normalize();
+        const momentum = temp2.copy(player.velocity);
+        momentum.addScaledVector(movementUp, -momentum.dot(movementUp));
+        if (hasInput) {
+          // Reversals spend some of the stored drive before building speed in
+          // the new direction, preserving a readable transfer of momentum.
+          if (momentum.lengthSq() > .01 && momentum.normalize().dot(input) < -.2) player.driveTime = Math.max(0, player.driveTime - dt * 3.5);
+          player.driveTime = Math.min(4, player.driveTime + dt);
+        } else {
+          player.driveTime = Math.max(0, player.driveTime - dt * 1.2);
+        }
+        const driveGain = 1 + Math.min(player.driveTime, 3) * .12;
+        const acceleration = (player.grounded ? GROUND_ACCELERATION : AIR_ACCELERATION) * driveGain;
+        player.velocity.addScaledVector(input, acceleration * dt);
+        const normalVelocity = player.velocity.dot(movementUp);
+        const tangentVelocity = temp2.copy(player.velocity);
+        tangentVelocity.addScaledVector(movementUp, -normalVelocity);
+        const maxSpeed = (player.grounded ? GROUND_MAX_SPEED : AIR_MAX_SPEED) + Math.min(player.driveTime, 3) * (player.grounded ? 3.5 : 2);
+        if (tangentVelocity.length() > maxSpeed) tangentVelocity.setLength(maxSpeed);
+        const damping = Math.exp(-(player.grounded ? GROUND_FRICTION : AIR_DRAG) * dt);
+        tangentVelocity.multiplyScalar(damping);
+        player.velocity.copy(tangentVelocity).addScaledVector(movementUp, normalVelocity);
+
+        player.velocity.addScaledVector(player.gravity, dt);
+      }
+      player.position.addScaledVector(player.velocity, dt);
+      rebaseVerticalWorld();
+      updateBoundaryEffects(dt);
+      collide(dt);
+      marble.position.copy(player.position);
+      updateFlightTrail(dt, flightMode);
+      for (const object of objects) {
+        if (object.userData.shapeChunkKey && object.userData.collider?.enabled === false) continue;
+        if (object.userData.dynamic) object.rotation.z += dt * object.userData.spin;
+        else {
+          object.rotation.x += dt * object.userData.spin;
+          object.rotation.y += dt * object.userData.spin * .7;
+        }
+        if (object.userData.rebounded) {
+          object.position.addScaledVector(object.userData.velocity, dt);
+          object.userData.velocity.multiplyScalar(Math.exp(-2.35 * dt));
+        } else {
+          object.position.y = object.userData.baseY + Math.sin(elapsed * 1.5 + object.userData.bob) * .6;
+        }
+        if (object.userData.fading) {
+          if (object.userData.fadeDelay > 0) object.userData.fadeDelay = Math.max(0, object.userData.fadeDelay - dt);
+          else object.userData.fade = Math.max(0, object.userData.fade - dt * 4.5);
+          object.material.opacity = (object.userData.baseOpacity ?? .68) * object.userData.fade;
+          if (!object.userData.shapeChunkKey) object.scale.multiplyScalar(1 + dt * 2.8);
+        }
+      }
+      driftSpawnTimer -= dt;
+      if (driftSpawnTimer <= 0) {
+        spawnDrifter();
+        driftSpawnTimer = 6 + Math.random() * 7;
+      }
+      for (let i = objects.length - 1; i >= 0; i--) {
+        const object = objects[i];
+        if (!object.userData.dynamic) continue;
+        object.userData.ttl -= dt;
+        if (object.userData.ttl <= 0 || object.userData.fade <= 0) removeDynamicObject(object);
+      }
+      updateObjectiveShapeGlows(dt);
+      updateIslandGlows(dt);
+      updateShapeGravityGlows(dt);
+      updateCamera(dt);
+      updateAutonomousMarbles(dt);
+      // Stars are a camera-relative shell, independent of player zoom and
+      // island streaming distance, so rotating or zooming cannot exhaust it.
+      particleField.position.copy(camera.position);
+      streamIslands();
+      streamShapes();
+      updateFantasyColorFilter(dt, elapsed * 1000);
+      updateFantasyPhotocellInterference();
+      updateFantasyShapeDisplayMode();
+      updateFogRenderCulling();
+      marble.quaternion.copy(camera.quaternion);
+      debug.update();
+      debug.updateReadout(dt);
+    }
+
+    // Camera collision is intentionally resolved only against the desired
+    // player-to-camera path. This prevents distant loaded islands from causing
+    // the historical “Island Camera Catch” behavior.
+    // FUNCTION: resolveCameraCollision — keeps the orbit camera outside intervening island surfaces.
+    function resolveCameraCollision(desired) {
+      cameraSafe.copy(desired);
+      cameraCollisionHit = false;
+      const cameraClearance = 2.5;
+      cameraCollisionPath.copy(desired).sub(player.position);
+      const pathLengthSq = cameraCollisionPath.lengthSq();
+      if (pathLengthSq < .0001) return cameraSafe;
+      for (const collider of colliders) {
+        const info = collider.userData.collider;
+        if (info.type !== 'island' || info.enabled === false) continue;
+        collider.updateMatrixWorld(true);
+        // Only islands whose conservative bounds intersect the actual
+        // player-to-camera segment can affect the camera. This prevents an
+        // unrelated loaded island from catching the orbit camera at a fixed
+        // point while still preserving collision for an island between the
+        // player and the desired camera position.
+        cameraCollisionCenter.set(0, (info.topY + info.bottomY) * .5, 0).applyMatrix4(collider.matrixWorld);
+        cameraCollisionClosest.copy(cameraCollisionCenter).sub(player.position);
+        const segmentT = THREE.MathUtils.clamp(cameraCollisionClosest.dot(cameraCollisionPath) / pathLengthSq, 0, 1);
+        cameraCollisionClosest.copy(player.position).addScaledVector(cameraCollisionPath, segmentT);
+        const bound = info.solidRadius + cameraClearance;
+        if (cameraCollisionClosest.distanceToSquared(cameraCollisionCenter) > bound * bound) continue;
+        collisionMatrix.copy(collider.matrixWorld).invert();
+        collisionLocal.copy(cameraSafe).applyMatrix4(collisionMatrix);
+        if (info.islandType === 'sphere') {
+          gravityLocalDelta.set(collisionLocal.x, collisionLocal.y - (info.sphereCenterY || 0), collisionLocal.z);
+          const distance = gravityLocalDelta.length();
+          const sphereClearance = info.sphereRadius + cameraClearance;
+          if (distance < sphereClearance) {
+            const localNormal = distance > .0001 ? gravityLocalDelta.multiplyScalar(1 / distance) : UP;
+            collisionLocal.set(0, info.sphereCenterY || 0, 0).addScaledVector(localNormal, sphereClearance);
+            cameraSafe.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+            cameraCollisionHit = true;
+          }
+          continue;
+        }
+        if (info.islandType === 'square') {
+          const halfExtent = info.halfExtent;
+          const clearance = cameraClearance;
+          const insideX = Math.abs(collisionLocal.x) < halfExtent + clearance;
+          const insideY = collisionLocal.y > info.bottomY - clearance && collisionLocal.y < info.topY + clearance;
+          const insideZ = Math.abs(collisionLocal.z) < halfExtent + clearance;
+          if (insideX && insideY && insideZ) {
+            const pushX = halfExtent + clearance - Math.abs(collisionLocal.x);
+            const pushY = Math.min(info.topY + clearance - collisionLocal.y, collisionLocal.y - (info.bottomY - clearance));
+            const pushZ = halfExtent + clearance - Math.abs(collisionLocal.z);
+            if (pushY <= pushX && pushY <= pushZ) collisionLocal.y = collisionLocal.y >= (info.topY + info.bottomY) * .5 ? info.topY + clearance : info.bottomY - clearance;
+            else if (pushX <= pushZ) collisionLocal.x = collisionLocal.x >= 0 ? halfExtent + clearance : -halfExtent - clearance;
+            else collisionLocal.z = collisionLocal.z >= 0 ? halfExtent + clearance : -halfExtent - clearance;
+            cameraSafe.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+            cameraCollisionHit = true;
+          }
+          continue;
+        }
+        const localX = collisionLocal.x, localZ = collisionLocal.z;
+        const localY = collisionLocal.y;
+        const aboveTop = info.topY + cameraClearance;
+        const insideFootprint = pointInPolygon(localX, localZ, info.topPolygon);
+        const inCone = localY > info.bottomY && localY < info.topY && pointInConicalCollider(localX, localZ, info.bottomPolygon, info.topPolygon, THREE.MathUtils.clamp((localY - info.bottomY) / (info.topY - info.bottomY), 0, 1));
+        if (inCone) {
+          cameraCollisionHit = true;
+          const sideDistance = coneSurfaceDistance(localX, localY, localZ, info);
+          const topDistance = insideFootprint ? info.topY - localY : Infinity;
+          if (topDistance <= sideDistance) collisionLocal.y = aboveTop;
+          else collisionLocal.addScaledVector(collisionClosest, sideDistance + cameraClearance);
+          cameraSafe.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+        } else if (insideFootprint && localY < aboveTop) {
+          cameraCollisionHit = true;
+          collisionLocal.y = aboveTop;
+          cameraSafe.copy(collisionLocal).applyMatrix4(collider.matrixWorld);
+        }
+      }
+      return cameraSafe;
+    }
+
+    // FUNCTION: updateFreeCamera — moves the independent C-key free camera in local view space.
+    function updateFreeCamera(dt) {
+      const forwardInput = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+      const sidewaysInput = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+      const verticalInput = (keys.has('Space') ? 1 : 0) - (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0);
+      freeCameraLookDirection.set(
+        -Math.sin(freeCameraYaw) * Math.cos(freeCameraPitch),
+        -Math.sin(freeCameraPitch),
+        -Math.cos(freeCameraYaw) * Math.cos(freeCameraPitch)
+      ).normalize();
+      freeCameraRight.set(Math.cos(freeCameraYaw), 0, -Math.sin(freeCameraYaw)).normalize();
+      freeCameraMove.copy(freeCameraLookDirection).multiplyScalar(forwardInput);
+      freeCameraMove.addScaledVector(freeCameraRight, sidewaysInput);
+      freeCameraMove.y += verticalInput;
+      if (freeCameraMove.lengthSq() > 1) freeCameraMove.normalize();
+      const speed = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 240 : 80;
+      freeCameraPosition.addScaledVector(freeCameraMove, speed * dt);
+      camera.position.copy(freeCameraPosition);
+      camera.up.copy(UP);
+      cameraTarget.copy(freeCameraPosition).add(freeCameraLookDirection);
+      camera.lookAt(cameraTarget);
+    }
+
+    // FUNCTION: updateCamera — applies orbit, gravity orientation, first-person, and free-camera poses.
+    function updateCamera(dt) {
+      if (freeCameraEnabled) {
+        cameraExitBlend = 0;
+        updateFreeCamera(dt);
+        marble.visible = camera.position.distanceTo(player.position) > .85 || debug.enabled;
+        const actualDistance = camera.position.distanceTo(player.position);
+        const closeness = THREE.MathUtils.clamp(1 - actualDistance / 13, 0, 1);
+        focusRangePass.uniforms.blurStrength.value = focusBlurEnabled ? 6 + closeness * 34 : 0;
+        focusRangePass.uniforms.edgeStrength.value = focusBlurEnabled ? .3 + closeness * .48 : 0;
+        cameraVignette.style.setProperty('--vignette-opacity', (0.08 + closeness * .2).toFixed(3));
+        cameraVignette.style.setProperty('--vignette-blur', `${(8 + closeness * 42).toFixed(1)}px`);
+        cameraVignette.style.setProperty('--vignette-edge-blur', `${(12 + closeness * 30).toFixed(1)}px`);
+        focusRangePass.enabled = focusBlurEnabled || boundaryEffectStrength > .001;
+        if (!focusBlurEnabled) cameraVignette.style.setProperty('--vignette-opacity', '0');
+        return;
+      }
+      updateCameraOrbitBasis();
+      const orbitRadius = Math.cos(cameraPitch) * cameraDistance;
+      const up = player.gravitationalIsland ? player.gravityUp : UP;
+      const distanceBlend = THREE.MathUtils.clamp(cameraDistance / 13, 0, 1);
+      cameraOrbitOffset.copy(cameraOrbitRight).multiplyScalar(Math.sin(cameraYaw) * orbitRadius);
+      cameraOrbitOffset.addScaledVector(cameraOrbitForward, -Math.cos(cameraYaw) * orbitRadius);
+      cameraOrbitOffset.addScaledVector(up, distanceBlend * 3.2 + Math.sin(cameraPitch) * cameraDistance);
+      cameraLookDirection.copy(cameraOrbitRight).multiplyScalar(-Math.sin(cameraYaw) * Math.cos(cameraPitch));
+      cameraLookDirection.addScaledVector(cameraOrbitForward, Math.cos(cameraYaw) * Math.cos(cameraPitch));
+      cameraLookDirection.addScaledVector(up, -Math.sin(cameraPitch)).normalize();
+      const firstPerson = cameraDistance < FIRST_PERSON_CAMERA_DISTANCE;
+      if (firstPerson) cameraDesired.copy(player.position);
+      else cameraDesired.copy(player.position).add(cameraOrbitOffset);
+      if (firstPerson) {
+        cameraSafe.copy(cameraDesired);
+        camera.position.copy(cameraDesired);
+      } else {
+        resolveCameraCollision(cameraDesired);
+        camera.position.lerp(cameraSafe, 1 - Math.pow(.0008, dt));
+      }
+      marble.visible = !firstPerson || debug.enabled;
+      if (player.gravitationalIsland) {
+        camera.up.copy(player.gravityUp);
+      } else {
+        cameraOrbitUp.copy(cameraOrbitRight).multiplyScalar(-Math.sin(cameraYaw) * Math.sin(cameraPitch));
+        cameraOrbitUp.addScaledVector(cameraOrbitForward, Math.cos(cameraYaw) * Math.sin(cameraPitch));
+        cameraOrbitUp.addScaledVector(up, Math.cos(cameraPitch)).normalize();
+        camera.up.copy(cameraOrbitUp);
+      }
+      if (firstPerson) cameraTarget.copy(cameraDesired).addScaledVector(cameraLookDirection, 10);
+      else cameraTarget.copy(player.position).addScaledVector(up, distanceBlend * 1.2);
+      camera.lookAt(cameraTarget);
+      if (cameraExitBlend > 0) {
+        cameraExitNormalPosition.copy(camera.position);
+        cameraExitNormalQuaternion.copy(camera.quaternion);
+        cameraExitBlend = Math.max(0, cameraExitBlend - dt / 1.1);
+        const transition = 1 - cameraExitBlend;
+        const easedTransition = transition * transition * (3 - 2 * transition);
+        camera.position.lerpVectors(cameraExitPosition, cameraExitNormalPosition, easedTransition);
+        camera.quaternion.slerpQuaternions(cameraExitQuaternion, cameraExitNormalQuaternion, easedTransition);
+      }
+      const actualDistance = camera.position.distanceTo(player.position);
+      const closeness = THREE.MathUtils.clamp(1 - actualDistance / 13, 0, 1);
+      focusRangePass.uniforms.blurStrength.value = focusBlurEnabled ? 6 + closeness * 34 : 0;
+      focusRangePass.uniforms.edgeStrength.value = focusBlurEnabled ? .3 + closeness * .48 : 0;
+      cameraVignette.style.setProperty('--vignette-opacity', (0.08 + closeness * .2).toFixed(3));
+      cameraVignette.style.setProperty('--vignette-blur', `${(8 + closeness * 42).toFixed(1)}px`);
+      cameraVignette.style.setProperty('--vignette-edge-blur', `${(12 + closeness * 30).toFixed(1)}px`);
+      focusRangePass.enabled = focusBlurEnabled || boundaryEffectStrength > .001;
+      if (!focusBlurEnabled) cameraVignette.style.setProperty('--vignette-opacity', '0');
+    }
+
+    // ========================================================================
+    // 8. MAIN UPDATE, RENDER, AND RESIZE LOOP
+    // ========================================================================
+    streamIslands();
+    streamShapes();
+    chooseFantasyGoal();
+    // FUNCTION: animate — schedules frames, advances simulation time, and renders the composer.
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), .033);
+      update(dt);
+      fantasy.update(dt);
+      if (fantasy.shouldRender()) composer.render();
+    }
+    animate();
+
+    // CALLBACK: resize — keeps camera, post-processing, and autonomous trails pixel-correct.
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+      composer.setSize(innerWidth, innerHeight);
+      fantasy.resize();
+      focusRangePass.uniforms.resolution.value.set(innerWidth, innerHeight);
+      for (const marbleState of autonomousMarbles) marbleState.trail.material.resolution.set(innerWidth, innerHeight);
+    });
+  </script>
+</body>
+</html>
